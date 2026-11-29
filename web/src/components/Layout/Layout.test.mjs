@@ -59,6 +59,17 @@ function hasClasses(element, expected) {
   }
 }
 
+// Strip tags to a fixpoint: a single pass can leave a partial tag behind when
+// markup overlaps (e.g. "<scr<script>ipt>"), so loop until nothing changes.
+function stripTags(html) {
+  let result = html;
+  for (;;) {
+    const next = result.replace(/<[^>]+>/g, '');
+    if (next === result) return result;
+    result = next;
+  }
+}
+
 test('Layout starts with a closed mobile drawer and an accessible content area', () => {
   const html = render(Layout);
   const aside = tag(html, 'aside', 'id', drawerId);
@@ -100,7 +111,7 @@ test('open Sidebar exposes the dialog, mobile close button, and navigation links
 
   hasClasses(tag(html, 'nav'), 'overscroll-contain');
   const nav = html.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/)[1];
-  const labels = Array.from(nav.matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/g), ([, body]) => body.replace(/<[^>]+>/g, '').trim());
+  const labels = Array.from(nav.matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/g), ([, body]) => stripTags(body).trim());
   assert.deepEqual(labels.sort(), ['Chat', 'Cron', 'Dashboard', 'Projects', 'Providers', 'Skills', 'System']);
 });
 
