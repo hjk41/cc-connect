@@ -1,7 +1,9 @@
 package claudecode
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1381,6 +1383,9 @@ func TestGetSessionHistory_LineOverCeilingReturnsError(t *testing.T) {
 	entries, err := a.GetSessionHistory(t.Context(), "s2", 0)
 	if err == nil {
 		t.Fatalf("want error for line over the ceiling, got %d entries", len(entries))
+	}
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("want line over the ceiling, got %v", err)
 	}
 }
 
