@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/chenhg5/cc-connect/core"
 )
+
+var _ core.ModelValidator = (*Agent)(nil)
 
 const (
 	// modelProbeTimeout bounds the one-shot AvailableModels probe. It
@@ -75,6 +78,55 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 		return configured
 	}
 	return a.probeAvailableModels()
+}
+
+// ValidateModel rejects unknown selections before /model mutates agent or
+// session state. When no catalog is discoverable yet, free-form model IDs are
+// allowed through so cold-start configuration keeps working.
+func (a *Agent) ValidateModel(ctx context.Context, model string) (string, error) {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return "", fmt.Errorf("acp: %w %q", core.ErrUnknownModel, model)
+	}
+	for _, mode := range a.PermissionModes() {
+		if strings.EqualFold(mode.Key, trimmed) {
+			return "", fmt.Errorf("acp: %w %q", core.ErrUnknownModel, trimmed)
+		}
+	}
+	models := a.AvailableModels(ctx)
+	if len(models) == 0 {
+		return trimmed, nil
+	}
+	for _, m := range models {
+		if m.Name == trimmed {
+			return m.Name, nil
+		}
+	}
+	for _, m := range models {
+		if strings.EqualFold(m.Name, trimmed) ||
+			(m.Alias != "" && strings.EqualFold(m.Alias, trimmed)) ||
+			(m.Desc != "" && strings.EqualFold(m.Desc, trimmed)) {
+			return m.Name, nil
+		}
+	}
+	a.mu.RLock()
+	resolver := a.ModelValueResolver
+	a.mu.RUnlock()
+	if resolver != nil {
+		values := make([]string, 0, len(models))
+		for _, m := range models {
+			values = append(values, m.Name)
+		}
+		if resolved, implied := resolver(trimmed, values); resolved != "" {
+			if implied != "" {
+				// Preserve the combined input (e.g. "gemini-4-neon-high") so
+				// SetModel / SetLiveModel can apply both model and effort.
+				return trimmed, nil
+			}
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("acp: %w %q", core.ErrUnknownModel, trimmed)
 }
 
 func (a *Agent) cachedModelOptionsSnapshot() []core.ModelOption {

@@ -55,7 +55,25 @@ type acpInitializeResult struct {
 			Resume json.RawMessage `json:"resume,omitempty"`
 			Close  json.RawMessage `json:"close,omitempty"`
 		} `json:"sessionCapabilities"`
+		Meta struct {
+			Factory struct {
+				PromptWhileRunning bool `json:"promptWhileRunning"`
+				ModelsList         bool `json:"modelsList"`
+			} `json:"factory"`
+			Antigravity struct {
+				SystemPrompt struct {
+					Append bool `json:"append"`
+				} `json:"systemPrompt"`
+			} `json:"antigravity"`
+		} `json:"_meta"`
 	} `json:"agentCapabilities"`
+}
+
+func midTurnPromptSupported(init *acpInitializeResult) bool {
+	if init == nil {
+		return false
+	}
+	return init.AgentCapabilities.Meta.Factory.PromptWhileRunning
 }
 
 // acpSessionListResult mirrors a `session/list` response.
@@ -79,17 +97,26 @@ func (a *Agent) probeSpawn(ctx context.Context, cwd string, onNotif rpcNotifyHan
 			slog.Debug("acp-probe: notification", "method", method)
 		}
 	}
-	bin, allArgs := a.cmd, append(append([]string{}, a.cliExtraArgs...), a.args...)
+	a.mu.RLock()
+	bin := a.cmd
+	baseArgs := a.args
+	if a.SpawnArgs != nil {
+		baseArgs = a.SpawnArgs()
+	}
+	allArgs := append(append([]string{}, a.cliExtraArgs...), baseArgs...)
 	if a.ProbeCommand != "" {
 		bin, allArgs = a.ProbeCommand, append([]string{}, a.ProbeArgs...)
 	}
+	extraEnv := append([]string(nil), a.extraEnv...)
+	spawnEnv := a.SpawnEnv
+	a.mu.RUnlock()
 	cmd := exec.CommandContext(ctx, bin, allArgs...)
 	cmd.Dir = cwd
-	env := append([]string(nil), a.extraEnv...)
-	if a.SpawnEnv != nil {
+	env := extraEnv
+	if spawnEnv != nil {
 		// SpawnEnv is prepended so its keys win. MergeEnv keeps the first
 		// occurrence of a key, matching Linux getenv.
-		env = append(append([]string(nil), a.SpawnEnv()...), env...)
+		env = append(append([]string(nil), spawnEnv()...), env...)
 	}
 	cmd.Env = core.MergeEnv(os.Environ(), env)
 

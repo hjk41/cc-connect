@@ -103,8 +103,9 @@ type acpSession struct {
 	// resumeSupported / closeSupported come from initialize
 	// sessionCapabilities. loadSession is passed separately because it is
 	// a bool, not an object.
-	resumeSupported bool
-	closeSupported  bool
+	resumeSupported  bool
+	closeSupported   bool
+	midTurnSupported atomic.Bool
 
 	// createdFresh is true after session/new. A resumed session does not
 	// get promptPrefix, which is only for the first turn of a new session.
@@ -176,6 +177,7 @@ type acpSessionConfig struct {
 	compactCommand         string
 	compactionNotifyMethod string
 	showModelName          bool
+	supportsMidTurnPrompt  bool
 	modeAliases            map[string]string
 	promptPrefix           string
 	callbacks              sessionCallbacks // may be nil
@@ -207,6 +209,7 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 		updateNotify:           make(chan struct{}, 1),
 	}
 	s.alive.Store(true)
+	s.midTurnSupported.Store(cfg.supportsMidTurnPrompt)
 
 	cmd := exec.CommandContext(sessionCtx, cfg.command, cfg.args...)
 	cmd.Dir = absWorkDir
@@ -318,6 +321,9 @@ func (s *acpSession) applyInitialize(initOut acpInitializeResult) {
 	s.promptImages = initOut.AgentCapabilities.PromptCapabilities.Image
 	s.resumeSupported = sessionResumeSupported(&initOut)
 	s.closeSupported = sessionCloseSupported(&initOut)
+	if midTurnPromptSupported(&initOut) {
+		s.midTurnSupported.Store(true)
+	}
 	slog.Debug("acp: initialized",
 		"protocol", initOut.ProtocolVersion,
 		"load_session", initOut.AgentCapabilities.LoadSession,
@@ -326,6 +332,7 @@ func (s *acpSession) applyInitialize(initOut acpInitializeResult) {
 		"list_sessions", listSupported,
 		"delete_session", deleteSupported,
 		"prompt_images", s.promptImages,
+		"mid_turn_prompt", s.midTurnSupported.Load(),
 	)
 	if s.callbacks != nil {
 		s.callbacks.reportListSupported(listSupported)
@@ -458,10 +465,22 @@ func (s *acpSession) SetLiveModel(model string) bool {
 	if sid == "" {
 		return false
 	}
+	configID := "model"
+	target := strings.TrimSpace(model)
+	impliedEffort := ""
+	if opt, hasOpt, _, _ := s.snapshotModelControls(); hasOpt {
+		if strings.TrimSpace(opt.ID) != "" {
+			configID = strings.TrimSpace(opt.ID)
+		}
+		if resolved, implied := s.resolveModelValue(target, opt); resolved != "" {
+			target = resolved
+			impliedEffort = implied
+		}
+	}
 	res, err := s.tr.call(s.ctx, "session/set_config_option", map[string]any{
 		"sessionId": sid,
-		"configId":  "model",
-		"value":     model,
+		"configId":  configID,
+		"value":     target,
 	})
 	if err != nil {
 		slog.Warn("acp: session/set_config_option model failed", "error", err)
@@ -472,6 +491,9 @@ func (s *acpSession) SetLiveModel(model string) bool {
 	}
 	if json.Unmarshal(res, &resp) == nil && len(resp.ConfigOptions) > 0 {
 		s.absorbConfigOptions(resp.ConfigOptions)
+	}
+	if impliedEffort != "" {
+		s.SetLiveReasoningEffort(impliedEffort)
 	}
 	// The model value is intentionally not logged; CodeQL taints it through
 	// the generic core.ModelSwitcher path from provider config.
@@ -989,9 +1011,64 @@ func (s *acpSession) emit(ev core.Event) {
 	}
 }
 
+var _ core.UserInputSteerer = (*acpSession)(nil)
+
+func (s *acpSession) hasPendingInteractiveRequest() bool {
+	s.permMu.Lock()
+	hasPerm := len(s.permByID) > 0
+	s.permMu.Unlock()
+	if hasPerm {
+		return true
+	}
+	s.askMu.Lock()
+	hasAsk := len(s.askByID) > 0
+	s.askMu.Unlock()
+	if hasAsk {
+		return true
+	}
+	s.planMu.Lock()
+	hasPlan := len(s.planByID) > 0
+	s.planMu.Unlock()
+	return hasPlan
+}
+
+// SteerUserInput delivers mid-turn input concurrently when the server
+// supports prompt-while-running (e.g. Factory Droid's _meta.factory.promptWhileRunning
+// or Antigravity ACP). When idle or unsupported, returns (false, nil) so the
+// engine falls back to the normal Send path.
+func (s *acpSession) SteerUserInput(prompt string) (bool, error) {
+	if !s.alive.Load() {
+		return false, fmt.Errorf("acp: session closed")
+	}
+	if s.promptInFlight.Load() == 0 || !s.midTurnSupported.Load() {
+		return false, nil
+	}
+	sid := s.currentACPSessionID()
+	if sid == "" {
+		return false, fmt.Errorf("acp: no agent session id")
+	}
+	prepared, blocks := s.preparePrompt(prompt, "", nil, nil)
+	if err := s.dispatchMidTurnPrompt(sid, prepared, blocks); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
 	if !s.alive.Load() {
 		return fmt.Errorf("acp: session closed")
+	}
+
+	// /ps injects a supplement while a turn is already running. For servers
+	// that advertise mid-turn prompt support, send concurrently without waiting
+	// for sendMu (which is held by the active outer turn).
+	if s.promptInFlight.Load() > 0 && s.midTurnSupported.Load() {
+		sid := s.currentACPSessionID()
+		if sid == "" {
+			return fmt.Errorf("acp: no agent session id")
+		}
+		prepared, blocks := s.preparePrompt(prompt, messageID, images, files)
+		return s.dispatchMidTurnPrompt(sid, prepared, blocks)
 	}
 
 	s.sendMu.Lock()
@@ -1003,6 +1080,23 @@ func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAt
 		return fmt.Errorf("acp: no agent session id")
 	}
 	return s.dispatchPrompt(sid, prompt, blocks)
+}
+
+func (s *acpSession) dispatchMidTurnPrompt(sid, prompt string, blocks []any) error {
+	if s.hasPendingInteractiveRequest() {
+		return fmt.Errorf("acp: waiting for a permission or question answer")
+	}
+	params := map[string]any{
+		"sessionId": sid,
+		"prompt":    blocks,
+	}
+	slog.Debug("acp: sending mid-turn session/prompt", "session_id", sid, "prompt_len", len(prompt))
+	s.promptInFlight.Add(1)
+	defer s.promptInFlight.Add(-1)
+	if _, err := s.tr.call(s.ctx, "session/prompt", params); err != nil {
+		return fmt.Errorf("acp: mid-turn session/prompt: %w", err)
+	}
+	return nil
 }
 
 func (s *acpSession) preparePrompt(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (string, []any) {

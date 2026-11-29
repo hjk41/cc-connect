@@ -92,6 +92,16 @@ type Agent struct {
 	// only reads at process start.
 	SpawnEnv func() []string
 
+	// SpawnArgs, when set, replaces a.args when building child process argv
+	// (after cliExtraArgs). Wrappers use it for mode-dependent CLI flags such
+	// as --dangerously-skip-permissions or --sandbox.
+	SpawnArgs func() []string
+
+	// SupportsMidTurnPrompt enables concurrent mid-turn session/prompt
+	// injection (/ps and SteerUserInput) for ACP servers that accept prompts
+	// while a turn is running even without advertising a vendor _meta flag.
+	SupportsMidTurnPrompt bool
+
 	// BeforeResume, when set, runs before the child process is spawned
 	// when StartSession is asked to resume a known session id. A nil hook
 	// is a no-op. A returned error is recorded as a startup warning and
@@ -179,6 +189,8 @@ type sessionCallbacks interface {
 var (
 	_ sessionCallbacks              = (*Agent)(nil)
 	_ core.ModelSwitcher            = (*Agent)(nil)
+	_ core.ModelValidator           = (*Agent)(nil)
+	_ core.ModeValidator            = (*Agent)(nil)
 	_ core.ReasoningEffortSwitcher  = (*Agent)(nil)
 	_ core.StartupWarner            = (*acpSession)(nil)
 	_ core.SessionDeleter           = (*Agent)(nil)
@@ -188,6 +200,10 @@ var (
 	_ core.ContextUsageReporter     = (*acpSession)(nil)
 	_ core.UsageSourceReporter      = (*acpSession)(nil)
 	_ core.ModelDisplayNameReporter = (*acpSession)(nil)
+	_ core.CommandProvider          = (*Agent)(nil)
+	_ core.SkillProvider            = (*Agent)(nil)
+	_ core.MemoryFileProvider       = (*Agent)(nil)
+	_ core.PlatformPromptInjector   = (*Agent)(nil)
 )
 
 // New builds an acp agent from project options.
@@ -415,7 +431,11 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	a.mu.RLock()
 	allowedTools := append([]string(nil), a.allowedTools...)
 	command := a.cmd
-	allArgs := append(append([]string{}, a.cliExtraArgs...), a.args...)
+	baseArgs := a.args
+	if a.SpawnArgs != nil {
+		baseArgs = a.SpawnArgs()
+	}
+	allArgs := append(append([]string{}, a.cliExtraArgs...), baseArgs...)
 	workDir := a.workDir
 	authMethod := a.authMethod
 	pendingMode := a.mode
@@ -425,6 +445,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	compactCommand := a.CompactCommand
 	compactionNotify := a.CompactionNotifyMethod
 	showModelName := a.ShowModelDisplayName
+	supportsMidTurn := a.SupportsMidTurnPrompt
 	pendingAliases := cloneModeAliases(a.modeAliases)
 	prefix := a.promptPrefix
 	extra := append([]string(nil), a.extraEnv...)
@@ -459,6 +480,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		compactCommand:         compactCommand,
 		compactionNotifyMethod: compactionNotify,
 		showModelName:          showModelName,
+		supportsMidTurnPrompt:  supportsMidTurn,
 		modeAliases:            pendingAliases,
 		promptPrefix:           prefix,
 		callbacks:              a,
@@ -482,6 +504,12 @@ func (a *Agent) SetPromptPrefix(prefix string) {
 	a.mu.Lock()
 	a.promptPrefix = strings.TrimSpace(prefix)
 	a.mu.Unlock()
+}
+
+// SetPlatformPrompt implements core.PlatformPromptInjector by delegating to
+// SetPromptPrefix so platform formatting instructions prepend to new sessions.
+func (a *Agent) SetPlatformPrompt(prompt string) {
+	a.SetPromptPrefix(prompt)
 }
 
 func (a *Agent) Stop() error { return nil }
@@ -518,6 +546,29 @@ func (a *Agent) CLIDisplayName() string {
 // both displaying `/mode` options and applying a mode selection. For
 // the generic ACP adapter we keep the Key == ACP modeId so downstream
 // `session/set_mode` calls don't need any translation.
+
+// ValidateMode implements core.ModeValidator. Before the first handshake when
+// no mode catalog has been observed yet, unknown modes pass through unless
+// empty; once modes are advertised, only recognized mode IDs or configured
+// aliases are accepted.
+func (a *Agent) ValidateMode(mode string) error {
+	trimmed := strings.TrimSpace(mode)
+	if trimmed == "" {
+		return fmt.Errorf("acp: permission mode must not be empty")
+	}
+	if a.matchModeID(trimmed) != "" {
+		return nil
+	}
+	modes := a.PermissionModes()
+	if len(modes) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(modes))
+	for _, m := range modes {
+		keys = append(keys, m.Key)
+	}
+	return fmt.Errorf("acp: unknown permission mode %q (available: %s)", trimmed, strings.Join(keys, ", "))
+}
 
 // SetMode stores a permission mode to apply to future sessions started
 // via StartSession. If the caller-provided mode matches a known cached
