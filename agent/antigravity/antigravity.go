@@ -13,9 +13,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"github.com/chenhg5/cc-connect/agent/acp"
 	"github.com/chenhg5/cc-connect/core"
 )
 
@@ -41,7 +43,13 @@ type Agent struct {
 	providers      []core.ProviderConfig
 	activeIdx      int
 	sessionEnv     []string
+	allowedTools   []string
+	promptPrefix   string
+	thoughtLevels  []string
 	mu             sync.RWMutex
+	activeACP      atomic.Pointer[agyACPSession]
+	acpAdminMu     sync.Mutex
+	acpAdminAgent  *acp.Agent
 	bgCtx          context.Context
 	bgCancel       context.CancelFunc
 	modelsMu       sync.Mutex
@@ -84,6 +92,18 @@ func New(opts map[string]any) (core.Agent, error) {
 		return nil, fmt.Errorf("antigravity: %q CLI not found in PATH, install from: https://antigravity.google/docs/cli-overview", cmd)
 	}
 
+	var allowedTools []string
+	switch raw := opts["allowed_tools"].(type) {
+	case []string:
+		allowedTools = append(allowedTools, raw...)
+	case []any:
+		for _, item := range raw {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				allowedTools = append(allowedTools, strings.TrimSpace(s))
+			}
+		}
+	}
+
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	a := &Agent{
 		effort:       effort,
@@ -93,6 +113,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		cmd:          cmd,
 		cliExtraArgs: extraArgs,
 		configEnv:    core.ParseConfigEnv(opts),
+		allowedTools: allowedTools,
 		timeout:      timeout,
 		activeIdx:    -1,
 		bgCtx:        bgCtx,
@@ -104,8 +125,10 @@ func New(opts map[string]any) (core.Agent, error) {
 
 func normalizeMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "yolo", "auto", "force", "bypasspermissions":
+	case "yolo", "auto", "force", "bypass", "bypasspermissions":
 		return "yolo"
+	case "accept-edits", "acceptedits":
+		return "accept-edits"
 	case "plan", "sandbox":
 		return "plan"
 	default:
@@ -117,8 +140,13 @@ func (a *Agent) Name() string { return "antigravity" }
 
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.workDir = dir
+	a.mu.Unlock()
+	a.acpAdminMu.Lock()
+	if a.acpAdminAgent != nil {
+		a.acpAdminAgent.SetWorkDir(dir)
+	}
+	a.acpAdminMu.Unlock()
 	slog.Info("antigravity: work_dir changed", "work_dir", dir)
 }
 
@@ -130,8 +158,13 @@ func (a *Agent) GetWorkDir() string {
 
 func (a *Agent) SetModel(model string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.model = model
+	a.mu.Unlock()
+	if model != "" {
+		if sess := a.activeACP.Load(); sess != nil {
+			sess.SetLiveModel(model)
+		}
+	}
 	slog.Info("antigravity: model changed", "model", model)
 }
 
@@ -224,6 +257,8 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
 	timeout := a.timeout
+	allowedTools := append([]string(nil), a.allowedTools...)
+	promptPrefix := a.promptPrefix
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
@@ -235,13 +270,30 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	a.mu.Unlock()
 
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
-		return newAgyACPSession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0)
+		onCaps := func(levels []string) {
+			a.mu.Lock()
+			a.thoughtLevels = append([]string(nil), levels...)
+			a.mu.Unlock()
+		}
+		sess, err := newAgyACPSessionWithOptions(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, allowedTools, promptPrefix, onCaps)
+		if err != nil {
+			return nil, err
+		}
+		a.activeACP.Store(sess)
+		return sess, nil
 	}
 	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, mode, sessionID, extraEnv, timeout)
 }
 
-func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
-	return listAntigravitySessions(a.workDir)
+func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
+	if a.checkSupportsACP(ctx) {
+		if admin := a.acpAdmin(); admin != nil {
+			if sessions, err := admin.ListSessions(ctx); err == nil && len(sessions) > 0 {
+				return sessions, nil
+			}
+		}
+	}
+	return listAntigravitySessions(a.GetWorkDir())
 }
 
 func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
@@ -311,6 +363,7 @@ func (a *Agent) GetMode() string {
 func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 	return []core.PermissionModeInfo{
 		{Key: "default", Name: "Default", NameZh: "默认", Desc: "Ask for approval through cc-connect on each tool use", DescZh: "每次工具调用都通过 cc-connect 请求确认"},
+		{Key: "accept-edits", Name: "Accept Edits", NameZh: "自动接受编辑", Desc: "Auto-approve file edits in workspace; ask for shell commands", DescZh: "自动批准工作区文件编辑，命令仍需确认"},
 		{Key: "yolo", Name: "YOLO", NameZh: "全自动", Desc: "Auto-approve all tool calls", DescZh: "自动批准所有工具调用"},
 		{Key: "plan", Name: "Plan", NameZh: "规划模式", Desc: "Read-only plan mode in sandbox", DescZh: "只读沙箱规划模式"},
 	}

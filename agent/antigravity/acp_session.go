@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -61,7 +62,7 @@ func (e *agyACPRPCError) Error() string {
 	return fmt.Sprintf("%d: %s", e.Code, e.Message)
 }
 
-const (
+var (
 	agyACPDefaultTurnTimeout = 15 * time.Minute
 	agyACPSettlementTimeout  = 45 * time.Second
 )
@@ -78,6 +79,10 @@ type agyACPSession struct {
 	*antigravitySession
 	effort                string
 	ctxWindowOverride     int
+	allowedTools          []string
+	promptPrefix          string
+	prefixed              atomic.Bool
+	createdFresh          bool
 	usageMu               sync.Mutex
 	lastUsage             *core.ContextUsage
 	stdin                 io.WriteCloser
@@ -87,6 +92,14 @@ type agyACPSession struct {
 	waiters               map[string]chan agyACPReply
 	prompts               map[string]*agyACPPrompt
 	permissions           map[string]agyACPPermission
+	elicitations          map[string]*agyElicitationState
+	baseModels            []string
+	modelDisplayNames     map[string]string
+	thoughtLevels         []string
+	reportedModel         string
+	reportedEffort        string
+	currentMode           string
+	onCapabilities        func(thoughtLevels []string)
 	ready                 bool
 	thought               strings.Builder
 	text                  strings.Builder
@@ -95,19 +108,34 @@ type agyACPSession struct {
 	turnTimer             *time.Timer
 	turnSequence          uint64
 	turnDeadline          time.Time
+	turnSettling          bool
 	usageIncomplete       bool
 	contextPrompt         int64
 	reportedContextWindow int
 }
 
 func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
+	return newAgyACPSessionWithOptions(ctx, command, extraArgs, workDir, model, effort, mode, resumeID, env, timeout, window, nil, "", nil)
+}
+
+func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, allowedTools []string, promptPrefix string, onCapabilities func(thoughtLevels []string)) (*agyACPSession, error) {
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {
 		return nil, err
 	}
 	s := &agyACPSession{
 		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
-		effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
+		effort:             effort,
+		ctxWindowOverride:  window,
+		allowedTools:       append([]string(nil), allowedTools...),
+		promptPrefix:       strings.TrimSpace(promptPrefix),
+		waiters:            make(map[string]chan agyACPReply),
+		prompts:            make(map[string]*agyACPPrompt),
+		permissions:        make(map[string]agyACPPermission),
+		elicitations:       make(map[string]*agyElicitationState),
+		modelDisplayNames:  make(map[string]string),
+		currentMode:        mode,
+		onCapabilities:     onCapabilities,
 	}
 	args := append(append([]string{}, extraArgs...), "acp")
 	switch mode {
@@ -151,7 +179,12 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 
 func (s *agyACPSession) initializeACP(resumeID string) error {
 	if _, err := s.callACP("initialize", map[string]any{
-		"protocolVersion": 1, "clientCapabilities": map[string]any{},
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"elicitation": map[string]any{
+				"form": map[string]any{},
+			},
+		},
 		"clientInfo": map[string]any{"name": "cc-connect", "version": "1"},
 	}); err != nil {
 		return err
@@ -161,6 +194,8 @@ func (s *agyACPSession) initializeACP(resumeID string) error {
 	if resumeID != "" && resumeID != core.ContinueSession {
 		method = "session/resume"
 		params["sessionId"] = resumeID
+	} else {
+		s.createdFresh = true
 	}
 	reply, err := s.callACP(method, params)
 	if err != nil {
@@ -168,27 +203,150 @@ func (s *agyACPSession) initializeACP(resumeID string) error {
 	}
 	var created struct {
 		SessionID string `json:"sessionId"`
+		Modes     *struct {
+			CurrentModeID string `json:"currentModeId"`
+		} `json:"modes"`
+		Models *struct {
+			CurrentModelID  string `json:"currentModelId"`
+			AvailableModels []struct {
+				ModelID string `json:"modelId"`
+				Name    string `json:"name"`
+			} `json:"availableModels"`
+		} `json:"models"`
+		ConfigOptions []agyACPConfigOption `json:"configOptions"`
 	}
 	if err := json.Unmarshal(reply, &created); err != nil || created.SessionID == "" {
 		return fmt.Errorf("antigravity ACP %s returned no session id", method)
 	}
 	s.chatID.Store(created.SessionID)
+	s.absorbInitMetadata(created.Models, created.ConfigOptions, created.Modes)
+
+	effectiveEffort := strings.TrimSpace(s.effort)
 	if s.model != "" {
-		if err := s.setACPOption("session/set_model", map[string]any{"sessionId": created.SessionID, "modelId": s.model}, true); err != nil {
-			return err
+		s.stateMu.Lock()
+		baseModels := append([]string(nil), s.baseModels...)
+		s.stateMu.Unlock()
+		if base, implied := splitAntigravityModelEffort(s.model, baseModels); base != "" && len(baseModels) > 0 {
+			if err := s.setACPOption("session/set_config_option", map[string]any{"sessionId": created.SessionID, "configId": "model", "value": base}, true); err != nil {
+				return err
+			}
+			s.stateMu.Lock()
+			s.reportedModel = base
+			s.stateMu.Unlock()
+			if effectiveEffort == "" && implied != "" {
+				effectiveEffort = implied
+			}
+		} else {
+			if err := s.setACPOption("session/set_model", map[string]any{"sessionId": created.SessionID, "modelId": s.model}, true); err != nil {
+				return err
+			}
+			s.stateMu.Lock()
+			s.reportedModel = s.model
+			s.stateMu.Unlock()
 		}
 	}
-	if s.effort != "" {
-		if err := s.setACPOption("session/set_config_option", map[string]any{"sessionId": created.SessionID, "configId": "thought_level", "value": s.effort}, true); err != nil {
+	if effectiveEffort != "" {
+		if err := s.setACPOption("session/set_config_option", map[string]any{"sessionId": created.SessionID, "configId": "thought_level", "value": effectiveEffort}, true); err != nil {
 			return err
 		}
+		s.stateMu.Lock()
+		s.reportedEffort = effectiveEffort
+		s.stateMu.Unlock()
 	}
 	if s.mode != "yolo" {
 		if err := s.setACPOption("session/set_mode", map[string]any{"sessionId": created.SessionID, "modeId": s.mode}, s.mode == "" || s.mode == "default"); err != nil {
 			return err
 		}
+		if s.mode != "" {
+			s.stateMu.Lock()
+			s.currentMode = s.mode
+			s.stateMu.Unlock()
+		}
 	}
 	return nil
+}
+
+type agyACPConfigOption struct {
+	ID           string `json:"id"`
+	Category     string `json:"category"`
+	CurrentValue string `json:"currentValue"`
+	Options      []struct {
+		Value string `json:"value"`
+		Name  string `json:"name"`
+	} `json:"options"`
+}
+
+func (s *agyACPSession) absorbInitMetadata(
+	models *struct {
+		CurrentModelID  string `json:"currentModelId"`
+		AvailableModels []struct {
+			ModelID string `json:"modelId"`
+			Name    string `json:"name"`
+		} `json:"availableModels"`
+	},
+	configOptions []agyACPConfigOption,
+	modes *struct {
+		CurrentModeID string `json:"currentModeId"`
+	},
+) {
+	s.stateMu.Lock()
+	if models != nil {
+		if models.CurrentModelID != "" && s.reportedModel == "" {
+			s.reportedModel = models.CurrentModelID
+		}
+		for _, m := range models.AvailableModels {
+			if m.ModelID != "" && m.Name != "" {
+				s.modelDisplayNames[m.ModelID] = m.Name
+			}
+		}
+	}
+	if modes != nil && modes.CurrentModeID != "" && s.currentMode == "" {
+		s.currentMode = modes.CurrentModeID
+	}
+	var learnedLevels []string
+	for _, opt := range configOptions {
+		switch {
+		case opt.Category == "model" || opt.ID == "model":
+			if opt.CurrentValue != "" {
+				s.reportedModel = opt.CurrentValue
+			}
+			var bases []string
+			for _, choice := range opt.Options {
+				if choice.Value != "" {
+					bases = append(bases, choice.Value)
+					if choice.Name != "" {
+						s.modelDisplayNames[choice.Value] = choice.Name
+					}
+				}
+			}
+			if len(bases) > 0 {
+				s.baseModels = bases
+			}
+		case opt.Category == "thought_level" || opt.ID == "thought_level":
+			if opt.CurrentValue != "" {
+				s.reportedEffort = opt.CurrentValue
+			}
+			var levels []string
+			for _, choice := range opt.Options {
+				if choice.Value != "" {
+					levels = append(levels, choice.Value)
+				}
+			}
+			if len(levels) > 0 {
+				s.thoughtLevels = levels
+				learnedLevels = append([]string(nil), levels...)
+			}
+		case opt.Category == "mode" || opt.ID == "mode":
+			if opt.CurrentValue != "" && s.mode != "yolo" {
+				s.currentMode = opt.CurrentValue
+			}
+		}
+	}
+	cb := s.onCapabilities
+	s.stateMu.Unlock()
+	if cb != nil && len(learnedLevels) > 0 {
+		cb(learnedLevels)
+	}
 }
 
 func (s *agyACPSession) setACPOption(method string, params map[string]any, optional bool) error {
@@ -279,12 +437,19 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 	}
 	// /ps uses the normal Send entry point to supplement a live turn.
 	midTurn = len(s.prompts) > 0
-	if midTurn && len(s.permissions) > 0 {
+	if midTurn && (len(s.permissions) > 0 || len(s.elicitations) > 0) {
 		s.stateMu.Unlock()
 		return fmt.Errorf("antigravity ACP is waiting for a permission or question answer")
 	}
 	paths := core.SaveFilesToDisk(s.workDir, messageID, files)
 	prompt = core.AppendFileRefs(prompt, paths)
+	if !midTurn && s.createdFresh && s.promptPrefix != "" && s.prefixed.CompareAndSwap(false, true) {
+		if strings.TrimSpace(prompt) == "" {
+			prompt = s.promptPrefix
+		} else {
+			prompt = s.promptPrefix + "\n\n" + prompt
+		}
+	}
 	blocks := []any{map[string]any{"type": "text", "text": prompt}}
 	for _, img := range images {
 		mime := img.MimeType
@@ -307,6 +472,7 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 	}
 	if !midTurn {
 		s.turnSequence++
+		s.turnSettling = false
 		timeout := s.timeout
 		if timeout <= 0 {
 			timeout = agyACPDefaultTurnTimeout
@@ -334,9 +500,22 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 
 // Called with stateMu held. Tightening a deadline never extends the turn.
 func (s *agyACPSession) armACPTurnTimeout(timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
+	s.setACPTurnDeadline(time.Now().Add(timeout), false)
+}
+
+// Called with stateMu held. When no explicit timeout_mins was configured and
+// the turn is not settling/cancelling, progress updates slide the idle
+// watchdog forward so long-running active turns are not killed mid-work.
+func (s *agyACPSession) refreshACPIdleTimeout() {
+	if s.timeout > 0 || s.turnSettling || len(s.prompts) == 0 || s.ctx.Err() != nil {
+		return
+	}
+	s.setACPTurnDeadline(time.Now().Add(agyACPDefaultTurnTimeout), true)
+}
+
+func (s *agyACPSession) setACPTurnDeadline(deadline time.Time, allowExtend bool) {
 	if s.turnTimer != nil {
-		if !deadline.Before(s.turnDeadline) {
+		if !allowExtend && !deadline.Before(s.turnDeadline) {
 			return
 		}
 		s.turnTimer.Stop()
@@ -450,12 +629,18 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 	}
 	if message.Method != "" {
 		if message.Method == "session/update" && s.ready {
+			s.refreshACPIdleTimeout()
 			s.updateACP(message.Params)
 		}
 		if message.Method == "session/request_permission" {
+			s.refreshACPIdleTimeout()
 			s.permissionACP(message.ID, message.Params)
 		}
-		if message.Method != "session/request_permission" && len(message.ID) > 0 && string(message.ID) != "null" {
+		if message.Method == "elicitation/create" {
+			s.refreshACPIdleTimeout()
+			s.elicitationACP(message.ID, message.Params)
+		}
+		if message.Method != "session/request_permission" && message.Method != "elicitation/create" && len(message.ID) > 0 && string(message.ID) != "null" {
 			_ = s.writeACP(map[string]any{"jsonrpc": "2.0", "id": message.ID, "error": map[string]any{"code": -32601, "message": "Method not supported"}})
 		}
 		return
@@ -523,6 +708,7 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 	if len(s.prompts) == 0 {
 		s.finishACPTurn()
 	} else {
+		s.turnSettling = true
 		s.armACPTurnTimeout(agyACPSettlementTimeout)
 	}
 }
@@ -532,6 +718,8 @@ func (s *agyACPSession) finishACPTurn() {
 		s.turnTimer.Stop()
 		s.turnTimer = nil
 	}
+	s.turnDeadline = time.Time{}
+	s.turnSettling = false
 	s.flushACPThought()
 	s.flushACPText(core.EventText)
 	if s.turnError != nil {
@@ -675,6 +863,18 @@ func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage
 		_ = s.writeACP(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}})
 		return
 	}
+	toolName := firstNonEmptyACP(request.Tool.Name, request.Tool.Title)
+	if s.isToolAllowed(toolName) {
+		outcome := map[string]any{"outcome": "cancelled"}
+		for _, option := range request.Options {
+			if option.Kind == "allow_once" || option.Kind == "allow_always" {
+				outcome = map[string]any{"outcome": "selected", "optionId": option.ID}
+				break
+			}
+		}
+		_ = s.writeACP(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"outcome": outcome}})
+		return
+	}
 	s.flushACPThought()
 	key := string(id)
 	s.permissions[key] = agyACPPermission{id: id, options: request.Options}
@@ -682,9 +882,40 @@ func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage
 	s.emitACP(core.Event{
 		Type:         core.EventPermissionRequest,
 		RequestID:    key,
-		ToolName:     firstNonEmptyACP(request.Tool.Name, request.Tool.Title),
+		ToolName:     toolName,
 		ToolInput:    toolInput,
 		ToolInputRaw: rawInputMap,
+	})
+}
+
+func (s *agyACPSession) isToolAllowed(toolName string) bool {
+	if toolName == "" || len(s.allowedTools) == 0 {
+		return false
+	}
+	for _, allowed := range s.allowedTools {
+		if strings.EqualFold(strings.TrimSpace(allowed), toolName) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *agyACPSession) elicitationACP(id json.RawMessage, params json.RawMessage) {
+	st, questions, err := parseAgyElicitationParams(params)
+	if err != nil {
+		slog.Warn("antigravity ACP: elicitation/create rejected", "error", err)
+		_ = s.writeACP(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"action": "decline"}})
+		return
+	}
+	st.RPCID = id
+	s.flushACPThought()
+	key := string(id)
+	s.elicitations[key] = st
+	s.emitACP(core.Event{
+		Type:      core.EventPermissionRequest,
+		RequestID: key,
+		ToolName:  "AskUserQuestion",
+		Questions: questions,
 	})
 }
 
@@ -905,6 +1136,14 @@ func formatACPPlan(entries []acpPlanEntry) string {
 func (s *agyACPSession) RespondPermission(id string, result core.PermissionResult) error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	if elicit, ok := s.elicitations[id]; ok {
+		resp := buildAgyElicitationResult(elicit, result)
+		if err := s.writeACP(map[string]any{"jsonrpc": "2.0", "id": elicit.RPCID, "result": resp}); err != nil {
+			return err
+		}
+		delete(s.elicitations, id)
+		return nil
+	}
 	request, ok := s.permissions[id]
 	if !ok {
 		return fmt.Errorf("antigravity ACP unknown permission %q", id)
@@ -927,9 +1166,177 @@ func (s *agyACPSession) RespondPermission(id string, result core.PermissionResul
 	return nil
 }
 
+// SteerUserInput implements core.UserInputSteerer by delivering mid-turn
+// user input via SendMidTurn when a turn is already active. When idle it
+// returns (false, nil) so the engine uses the ordinary Send path.
+func (s *agyACPSession) SteerUserInput(prompt string) (bool, error) {
+	if !s.Alive() {
+		return false, fmt.Errorf("antigravity ACP session is closed")
+	}
+	s.stateMu.Lock()
+	active := len(s.prompts) > 0
+	s.stateMu.Unlock()
+	if !active {
+		return false, nil
+	}
+	if err := s.SendMidTurn(prompt, "", nil, nil); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// SetLiveModel switches the running ACP session's model (and implied effort
+// when a combined ID like "gemini-4-neon-high" is provided).
+func (s *agyACPSession) SetLiveModel(model string) bool {
+	if !s.Alive() {
+		return false
+	}
+	sid := s.CurrentSessionID()
+	if sid == "" {
+		return false
+	}
+	target := strings.TrimSpace(model)
+	if target == "" {
+		return false
+	}
+	s.stateMu.Lock()
+	baseModels := append([]string(nil), s.baseModels...)
+	s.stateMu.Unlock()
+
+	if base, implied := splitAntigravityModelEffort(target, baseModels); base != "" && len(baseModels) > 0 {
+		if _, err := s.callACP("session/set_config_option", map[string]any{
+			"sessionId": sid,
+			"configId":  "model",
+			"value":     base,
+		}); err != nil {
+			slog.Warn("antigravity ACP: live set model config_option failed", "error", err)
+			return false
+		}
+		s.stateMu.Lock()
+		s.reportedModel = base
+		s.stateMu.Unlock()
+		if implied != "" {
+			s.SetLiveReasoningEffort(implied)
+		}
+		return true
+	}
+
+	if _, err := s.callACP("session/set_model", map[string]any{
+		"sessionId": sid,
+		"modelId":   target,
+	}); err != nil {
+		slog.Warn("antigravity ACP: live session/set_model failed", "error", err)
+		return false
+	}
+	s.stateMu.Lock()
+	s.reportedModel = target
+	s.stateMu.Unlock()
+	return true
+}
+
+// SetLiveMode implements core.LiveModeSwitcher for ACP-native permission modes
+// (default, accept-edits, plan). Entering or leaving yolo returns false so the
+// engine restarts the process with/without --dangerously-skip-permissions.
+func (s *agyACPSession) SetLiveMode(mode string) bool {
+	if !s.Alive() {
+		return false
+	}
+	sid := s.CurrentSessionID()
+	if sid == "" {
+		return false
+	}
+	target := normalizeMode(mode)
+	s.stateMu.Lock()
+	prev := s.currentMode
+	s.stateMu.Unlock()
+	if target == "yolo" || prev == "yolo" {
+		return false
+	}
+	if _, err := s.callACP("session/set_mode", map[string]any{
+		"sessionId": sid,
+		"modeId":    target,
+	}); err != nil {
+		slog.Warn("antigravity ACP: live session/set_mode failed", "mode", target, "error", err)
+		return false
+	}
+	s.stateMu.Lock()
+	s.currentMode = target
+	s.stateMu.Unlock()
+	return true
+}
+
+// SetLiveReasoningEffort implements core.LiveReasoningSwitcher via
+// session/set_config_option for thought_level.
+func (s *agyACPSession) SetLiveReasoningEffort(effort string) bool {
+	if !s.Alive() {
+		return false
+	}
+	sid := s.CurrentSessionID()
+	if sid == "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(effort)
+	if trimmed == "" {
+		return false
+	}
+	if _, err := s.callACP("session/set_config_option", map[string]any{
+		"sessionId": sid,
+		"configId":  "thought_level",
+		"value":     trimmed,
+	}); err != nil {
+		slog.Warn("antigravity ACP: live thought_level failed", "effort", trimmed, "error", err)
+		return false
+	}
+	s.stateMu.Lock()
+	s.reportedEffort = trimmed
+	s.stateMu.Unlock()
+	return true
+}
+
+func (s *agyACPSession) GetModel() string {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.reportedModel != "" {
+		return s.reportedModel
+	}
+	return s.model
+}
+
+func (s *agyACPSession) GetModelDisplayName() string {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	model := s.reportedModel
+	if model == "" {
+		model = s.model
+	}
+	if name := s.modelDisplayNames[model]; name != "" {
+		return name
+	}
+	return model
+}
+
+func (s *agyACPSession) GetReasoningEffort() string {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.reportedEffort != "" {
+		return s.reportedEffort
+	}
+	return s.effort
+}
+
+func (s *agyACPSession) CurrentMode() string {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.currentMode != "" {
+		return s.currentMode
+	}
+	return s.mode
+}
+
 func (s *agyACPSession) CancelTurn() error {
 	s.stateMu.Lock()
 	if len(s.prompts) > 0 && s.ctx.Err() == nil {
+		s.turnSettling = true
 		s.armACPTurnTimeout(agyACPSettlementTimeout)
 	}
 	s.stateMu.Unlock()
