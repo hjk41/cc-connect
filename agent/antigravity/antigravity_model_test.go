@@ -1,9 +1,16 @@
 package antigravity
 
 import (
+	"context"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/chenhg5/cc-connect/internal/testutil"
 )
 
 func TestConfiguredModels_BoundaryConditions(t *testing.T) {
@@ -53,5 +60,189 @@ func TestGetModel_PrefersActiveProviderModel(t *testing.T) {
 
 	if got := a.GetModel(); got != "gemini-2.5-pro" {
 		t.Fatalf("GetModel() = %q, want gemini-2.5-pro", got)
+	}
+}
+
+func TestParseCLIModelsOutput(t *testing.T) {
+	raw := "" +
+		"\r⠋ Fetching available models...\r\x1b[0mgemini-4-neon-high\tGemini 4 Neon (High)\r\n" +
+		"gemini-4-carbon-high             Gemini 4 Carbon (High)\n" +
+		"claude-opus-5-5-high\tClaude Opus 5.5 (High)\n" +
+		"gemini-4-neon-high\tDuplicate Should Be Ignored\n" +
+		"Usage: agy models [flags]\n" +
+		"Fetching available models...\n" +
+		"MODEL   DESCRIPTION\n" +
+		"gpt-oss-120b-medium\n"
+
+	got := parseCLIModelsOutput([]byte(raw))
+	want := []core.ModelOption{
+		{Name: "gemini-4-neon-high", Desc: "Gemini 4 Neon (High)"},
+		{Name: "gemini-4-carbon-high", Desc: "Gemini 4 Carbon (High)"},
+		{Name: "claude-opus-5-5-high", Desc: "Claude Opus 5.5 (High)"},
+		{Name: "gpt-oss-120b-medium", Desc: ""},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parseCLIModelsOutput() =\n%#v\nwant:\n%#v", got, want)
+	}
+}
+
+func TestAvailableModels_UsesCLIAndCaches(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	var calls atomic.Int32
+	a := &Agent{
+		cmd:       "agy",
+		activeIdx: -1,
+		modelsRunner: func(_ context.Context, _ string, _ []string, _ string, _ []string) ([]byte, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				return []byte("gemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n"), nil
+			}
+			return []byte("gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"), nil
+		},
+	}
+
+	got := a.AvailableModels(context.Background())
+	if len(got) != 2 || got[0].Name != "gemini-4-neon-high" || got[1].Name != "claude-opus-5-5-high" {
+		t.Fatalf("first AvailableModels() = %#v", got)
+	}
+
+	// Second call within TTL must hit cache without re-running CLI.
+	got2 := a.AvailableModels(context.Background())
+	if !reflect.DeepEqual(got2, got) {
+		t.Fatalf("cached AvailableModels() = %#v, want %#v", got2, got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("CLI runner calls = %d, want 1", calls.Load())
+	}
+
+	// Expire cache: stale models return immediately while background refresh updates cache.
+	a.modelsMu.Lock()
+	a.cachedModelsAt = time.Now().Add(-modelsCacheTTL - time.Minute)
+	a.modelsMu.Unlock()
+
+	stale := a.AvailableModels(context.Background())
+	if !reflect.DeepEqual(stale, got) {
+		t.Fatalf("stale-while-revalidate AvailableModels() = %#v, want %#v", stale, got)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		refreshed := a.AvailableModels(context.Background())
+		if len(refreshed) == 1 && refreshed[0].Name == "gemini-4-neon-xhigh" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("cache did not refresh in background; calls=%d models=%#v", calls.Load(), a.AvailableModels(context.Background()))
+}
+
+func TestAvailableModels_ConfiguredModelsTakePrecedence(t *testing.T) {
+	var calls atomic.Int32
+	a := &Agent{
+		cmd:       "agy",
+		activeIdx: 0,
+		providers: []core.ProviderConfig{
+			{
+				Name:   "custom",
+				Models: []core.ModelOption{{Name: "custom-model", Desc: "Custom"}},
+			},
+		},
+		modelsRunner: func(_ context.Context, _ string, _ []string, _ string, _ []string) ([]byte, error) {
+			calls.Add(1)
+			return []byte("gemini-4-neon-high\tGemini 4 Neon (High)\n"), nil
+		},
+	}
+
+	got := a.AvailableModels(context.Background())
+	if len(got) != 1 || got[0].Name != "custom-model" {
+		t.Fatalf("AvailableModels() = %#v, want custom-model", got)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("CLI runner should not be called when provider models are configured; calls=%d", calls.Load())
+	}
+}
+
+func TestAvailableModels_FallsBackOnCLIErrorAndSlowTimeout(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	t.Run("cli_error_falls_back_to_defaults", func(t *testing.T) {
+		a := &Agent{
+			cmd:       "agy",
+			activeIdx: -1,
+			modelsRunner: func(_ context.Context, _ string, _ []string, _ string, _ []string) ([]byte, error) {
+				return nil, errors.New("boom")
+			},
+		}
+		got := a.AvailableModels(context.Background())
+		if !reflect.DeepEqual(got, defaultAntigravityModels()) {
+			t.Fatalf("AvailableModels() = %#v, want default fallback", got)
+		}
+	})
+
+	t.Run("slow_cold_fetch_survives_short_caller_timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		a := &Agent{
+			cmd:       "agy",
+			activeIdx: -1,
+			modelsRunner: func(_ context.Context, _ string, _ []string, _ string, _ []string) ([]byte, error) {
+				<-release
+				return []byte("gemini-4-neon-high\tGemini 4 Neon (High)\n"), nil
+			},
+		}
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		got := a.AvailableModels(shortCtx)
+		if !reflect.DeepEqual(got, defaultAntigravityModels()) {
+			t.Fatalf("cold timeout AvailableModels() = %#v, want default fallback", got)
+		}
+
+		// Background fetch finishes after caller timed out, warming the cache for the next call.
+		close(release)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			next := a.AvailableModels(context.Background())
+			if len(next) == 1 && next[0].Name == "gemini-4-neon-high" {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("background fetch did not populate cache after caller timeout")
+	})
+}
+
+func TestAvailableModels_ExecutesCLISubprocess(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	cmdPath := filepath.Join(t.TempDir(), "fake-agy.sh")
+	script := `#!/bin/sh
+if [ "$1" = "--flag" ] && [ "$2" = "models" ]; then
+  printf 'Fetching available models...\n' >&2
+  printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
+  printf 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n'
+  exit 0
+fi
+exit 1
+`
+	cmdPath = testutil.Shell(t, cmdPath, script)
+
+	a := &Agent{
+		cmd:          cmdPath,
+		cliExtraArgs: []string{"--flag"},
+		workDir:      t.TempDir(),
+		activeIdx:    -1,
+	}
+
+	got := a.AvailableModels(context.Background())
+	want := []core.ModelOption{
+		{Name: "gemini-4-neon-high", Desc: "Gemini 4 Neon (High)"},
+		{Name: "claude-sonnet-5-5-high", Desc: "Claude Sonnet 5.5 (High)"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("AvailableModels() via subprocess = %#v, want %#v", got, want)
 	}
 }

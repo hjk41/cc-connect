@@ -30,18 +30,25 @@ func init() {
 //   - "yolo":      auto-approve all tools (--dangerously-skip-permissions)
 //   - "plan":      read-only plan mode with terminal sandbox constraints (--sandbox)
 type Agent struct {
-	effort       string
-	workDir      string
-	model        string
-	mode         string
-	cmd          string   // CLI binary name, default "agy"
-	cliExtraArgs []string // extra args from cmd after the binary name
-	configEnv    []string // env vars from [projects.agent.options.env]
-	timeout      time.Duration
-	providers    []core.ProviderConfig
-	activeIdx    int
-	sessionEnv   []string
-	mu           sync.RWMutex
+	effort         string
+	workDir        string
+	model          string
+	mode           string
+	cmd            string   // CLI binary name, default "agy"
+	cliExtraArgs   []string // extra args from cmd after the binary name
+	configEnv      []string // env vars from [projects.agent.options.env]
+	timeout        time.Duration
+	providers      []core.ProviderConfig
+	activeIdx      int
+	sessionEnv     []string
+	mu             sync.RWMutex
+	bgCtx          context.Context
+	bgCancel       context.CancelFunc
+	modelsMu       sync.Mutex
+	cachedModels   []core.ModelOption
+	cachedModelsAt time.Time
+	modelsFetching chan struct{}
+	modelsRunner   cliModelsRunner
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -77,7 +84,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		return nil, fmt.Errorf("antigravity: %q CLI not found in PATH, install from: https://antigravity.google/docs/cli-overview", cmd)
 	}
 
-	return &Agent{
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	a := &Agent{
 		effort:       effort,
 		workDir:      workDir,
 		model:        model,
@@ -87,7 +95,11 @@ func New(opts map[string]any) (core.Agent, error) {
 		configEnv:    core.ParseConfigEnv(opts),
 		timeout:      timeout,
 		activeIdx:    -1,
-	}, nil
+		bgCtx:        bgCtx,
+		bgCancel:     bgCancel,
+	}
+	a.refreshCLIModels()
+	return a, nil
 }
 
 func normalizeMode(raw string) string {
@@ -139,15 +151,13 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
+	if models := a.cliModels(ctx); len(models) > 0 {
+		return models
+	}
 	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
 		return models
 	}
-	return []core.ModelOption{
-		{Name: "gemini-3.1-pro-preview", Desc: "Gemini 3.1 Pro Preview"},
-		{Name: "gemini-3-flash-preview", Desc: "Gemini 3 Flash Preview"},
-		{Name: "gemini-2.5-pro", Desc: "Gemini 2.5 Pro"},
-		{Name: "gemini-2.5-flash", Desc: "Gemini 2.5 Flash"},
-	}
+	return defaultAntigravityModels()
 }
 
 func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
@@ -274,7 +284,12 @@ func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
 	return fmt.Errorf("session file not found: %s", sessionID)
 }
 
-func (a *Agent) Stop() error { return nil }
+func (a *Agent) Stop() error {
+	if a.bgCancel != nil {
+		a.bgCancel()
+	}
+	return nil
+}
 
 // AppliesModeOnResume reports that launch settings include the selected mode
 // when restoring an existing conversation.
@@ -354,12 +369,14 @@ func (a *Agent) SetActiveProvider(name string) bool {
 	defer a.mu.Unlock()
 	if name == "" {
 		a.activeIdx = -1
+		a.invalidateCLIModelsCache()
 		slog.Info("antigravity: provider cleared")
 		return true
 	}
 	for i, p := range a.providers {
 		if p.Name == name {
 			a.activeIdx = i
+			a.invalidateCLIModelsCache()
 			slog.Info("antigravity: provider switched", "provider", name)
 			return true
 		}
