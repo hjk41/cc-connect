@@ -32,6 +32,9 @@ func (a *Agent) SetReasoningEffort(effort string) {
 	a.mu.Lock()
 	a.reasoningEffort = canonical
 	a.mu.Unlock()
+	if sess := a.activeSession.Load(); sess != nil {
+		sess.SetLiveReasoningEffort(canonical)
+	}
 	slog.Info("acp: reasoning effort changed for future sessions", "effort", canonical)
 }
 

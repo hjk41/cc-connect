@@ -634,6 +634,10 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 	if s.replaying.Load() {
 		return
 	}
+	if s.promptInFlight.Load() > 0 && isTransientProviderErrorChunk(params) {
+		slog.Debug("acp: suppressed transient provider error chunk pending RPC outcome", "session_id", sid)
+		return
+	}
 	events := mapSessionUpdate(sid, params)
 	if kind, update, _ := peekSessionUpdate(params); kind == "tool_call_update" {
 		events = s.refineToolUpdateEvents(update, events)
@@ -1128,6 +1132,9 @@ func (s *acpSession) dispatchPrompt(sid, prompt string, blocks []any) error {
 	}
 	s.promptInFlight.Add(1)
 	res, err := s.tr.call(s.ctx, "session/prompt", params)
+	if err != nil && !s.isCompactPrompt(prompt) && s.alive.Load() && s.ctx.Err() == nil && isRecoverableProviderUnavailable(err) {
+		res, err = s.recoverProviderUnavailable(sid)
+	}
 	if err != nil {
 		s.promptInFlight.Add(-1)
 		s.emit(core.Event{Type: core.EventError, Error: err})
