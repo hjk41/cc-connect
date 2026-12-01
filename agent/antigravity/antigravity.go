@@ -32,7 +32,7 @@ func init() {
 //   - "yolo":      auto-approve all tools (--dangerously-skip-permissions)
 //   - "plan":      read-only plan mode with terminal sandbox constraints (--sandbox)
 type Agent struct {
-	effort         string
+	effort         string // passed as agy --effort
 	workDir        string
 	model          string
 	mode           string
@@ -106,9 +106,9 @@ func New(opts map[string]any) (core.Agent, error) {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	a := &Agent{
-		effort:       effort,
 		workDir:      workDir,
 		model:        model,
+		effort:       normalizeEffort(effort),
 		mode:         mode,
 		cmd:          cmd,
 		cliExtraArgs: extraArgs,
@@ -168,10 +168,99 @@ func (a *Agent) SetModel(model string) {
 	slog.Info("antigravity: model changed", "model", model)
 }
 
+// GetModel reports the model turns actually run on. When the installed agy
+// cannot take --model (or could not be probed), turns drop the configured
+// model and agy uses its own default (see supportedModelAndEffort), so the
+// configured value is not reported either.
 func (a *Agent) GetModel() string {
+	a.mu.RLock()
+	model := core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	a.mu.RUnlock()
+	if strings.TrimSpace(model) != "" && a.activeACP.Load() == nil && !a.capabilities().model {
+		return ""
+	}
+	return model
+}
+
+// normalizeEffort only canonicalizes the spelling. Whether agy accepts the
+// value is decided against the CLI's own help text (see capabilities.go).
+func normalizeEffort(raw string) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	if !agyEffortToken.MatchString(raw) {
+		return ""
+	}
+	return raw
+}
+
+// capabilities reports what the configured agy CLI accepts (probed once per
+// process and cached).
+func (a *Agent) capabilities() agyCapabilities {
+	a.mu.RLock()
+	cmdName := a.cmd
+	extraArgs := append([]string(nil), a.cliExtraArgs...)
+	env := core.MergeEnv(os.Environ(), append(append([]string(nil), a.configEnv...), a.providerEnvLocked()...))
+	a.mu.RUnlock()
+	return agyCapabilitiesFor(context.Background(), cmdName, extraArgs, env)
+}
+
+func (a *Agent) SetReasoningEffort(effort string) {
+	normalized := normalizeEffort(effort)
+	if normalized != "" {
+		a.mu.RLock()
+		learned := append([]string(nil), a.thoughtLevels...)
+		a.mu.RUnlock()
+		if len(learned) > 0 {
+			if canonical := matchAntigravityEffort(normalized, learned); canonical != "" {
+				normalized = canonical
+			} else {
+				slog.Warn("antigravity: reasoning effort not supported by active ACP session, ignoring",
+					"effort", normalized, "supported", learned)
+				normalized = ""
+			}
+		} else if caps := a.capabilities(); caps.probed && !caps.supportsEffort(normalized) {
+			// A failed probe says nothing about the CLI: keep the user's choice
+			// and let the per-turn gate decide whether it can be passed.
+			slog.Warn("antigravity: reasoning effort not supported by this agy, ignoring",
+				"effort", normalized, "supported", caps.supportedEfforts())
+			normalized = ""
+		}
+	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	a.effort = normalized
+	a.mu.Unlock()
+	if normalized != "" {
+		if sess := a.activeACP.Load(); sess != nil {
+			sess.SetLiveReasoningEffort(normalized)
+		}
+	}
+	slog.Info("antigravity: reasoning effort changed", "effort", normalized)
+}
+
+func (a *Agent) GetReasoningEffort() string {
+	a.mu.RLock()
+	effort := strings.TrimSpace(a.effort)
+	a.mu.RUnlock()
+	if effort != "" {
+		return effort
+	}
+	if sess := a.activeACP.Load(); sess != nil {
+		if live := sess.GetReasoningEffort(); live != "" {
+			return live
+		}
+	}
+	return ""
+}
+
+// AvailableReasoningEfforts lists the values accepted for reasoning effort:
+// ACP-advertised thought levels when known, otherwise values probed from agy --help.
+func (a *Agent) AvailableReasoningEfforts() []string {
+	a.mu.RLock()
+	learned := append([]string(nil), a.thoughtLevels...)
+	a.mu.RUnlock()
+	if len(learned) > 0 {
+		return learned
+	}
+	return a.capabilities().supportedEfforts()
 }
 
 func (a *Agent) configuredModels() []core.ModelOption {
@@ -191,6 +280,19 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 		return models
 	}
 	return defaultAntigravityModels()
+}
+
+func parseAgyModels(out string) []core.ModelOption {
+	var models []core.ModelOption
+	for _, line := range strings.Split(out, "\n") {
+		id, desc, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		id = strings.TrimSpace(id)
+		if !ok || id == "" || strings.ContainsAny(id, " ") {
+			continue
+		}
+		models = append(models, core.ModelOption{Name: id, Desc: strings.TrimSpace(desc)})
+	}
+	return models
 }
 
 func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
@@ -282,7 +384,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		a.activeACP.Store(sess)
 		return sess, nil
 	}
-	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, mode, sessionID, extraEnv, timeout)
+	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
 }
 
 func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
@@ -293,10 +395,18 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
 			}
 		}
 	}
+	if cliDir, err := agyCLIDir(); err == nil {
+		if sessions, found, err := listAgyConversations(cliDir, a.GetWorkDir()); found {
+			return sessions, err
+		}
+	}
 	return listAntigravitySessions(a.GetWorkDir())
 }
 
 func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+	if found, err := deleteAgyConversation(sessionID); found {
+		return err
+	}
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("antigravity: cannot determine home dir: %w", err)
