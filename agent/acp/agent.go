@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os/exec"
@@ -101,6 +102,30 @@ type Agent struct {
 	// injection (/ps and SteerUserInput) for ACP servers that accept prompts
 	// while a turn is running even without advertising a vendor _meta flag.
 	SupportsMidTurnPrompt bool
+
+	// SoftPreemptMidTurn enables mid-turn /ps and SteerUserInput on ACP
+	// servers that reject concurrent session/prompt calls by sending
+	// session/cancel and immediately continuing the same turn with the
+	// user's supplement.
+	SoftPreemptMidTurn bool
+
+	// SystemPrompt is injected once per conversation as a <system-reminder>
+	// block without touching workspace files, and is unaffected by
+	// SetPlatformPrompt resets.
+	SystemPrompt string
+
+	// TextFilterFactory, when set, creates a per-session streaming filter
+	// that cleans vendor markup (e.g. <ref_snippet>) and extracts validated
+	// output attachment paths for EventResult.AttachmentPaths.
+	TextFilterFactory func(workDir string) TextChunkFilter
+
+	// VendorNotificationHandler translates non-standard JSON-RPC
+	// notifications (e.g. "_cognition.ai/*") into core.Event items.
+	VendorNotificationHandler func(method string, params json.RawMessage) []core.Event
+
+	// SessionUpdateMetaHandler translates vendor _meta payloads on
+	// session/update notifications into supplementary core.Event items.
+	SessionUpdateMetaHandler func(sessionID string, params json.RawMessage) []core.Event
 
 	// BeforeResume, when set, runs before the child process is spawned
 	// when StartSession is asked to resume a known session id. A nil hook
@@ -446,6 +471,11 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	compactionNotify := a.CompactionNotifyMethod
 	showModelName := a.ShowModelDisplayName
 	supportsMidTurn := a.SupportsMidTurnPrompt
+	softPreempt := a.SoftPreemptMidTurn
+	sysPrompt := a.SystemPrompt
+	textFilterFactory := a.TextFilterFactory
+	vendorNotify := a.VendorNotificationHandler
+	updateMeta := a.SessionUpdateMetaHandler
 	pendingAliases := cloneModeAliases(a.modeAliases)
 	prefix := a.promptPrefix
 	extra := append([]string(nil), a.extraEnv...)
@@ -481,6 +511,11 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		compactionNotifyMethod: compactionNotify,
 		showModelName:          showModelName,
 		supportsMidTurnPrompt:  supportsMidTurn,
+		softPreemptMidTurn:     softPreempt,
+		systemPrompt:           sysPrompt,
+		textFilterFactory:      textFilterFactory,
+		vendorNotifyHandler:    vendorNotify,
+		updateMetaHandler:      updateMeta,
 		modeAliases:            pendingAliases,
 		promptPrefix:           prefix,
 		callbacks:              a,

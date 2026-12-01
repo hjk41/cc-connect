@@ -54,6 +54,10 @@ var (
 	_ core.SessionIDValidator      = (*Agent)(nil)
 	_ core.SessionTitleProvider    = (*Agent)(nil)
 	_ core.AgentDoctorInfo         = (*Agent)(nil)
+	_ core.SystemPromptSupporter   = (*Agent)(nil)
+	_ core.CommandProvider         = (*Agent)(nil)
+	_ core.ProviderSwitcher        = (*Agent)(nil)
+	_ core.DoctorChecker           = (*Agent)(nil)
 )
 
 // Agent embeds *acp.Agent so it inherits the ACP session, history,
@@ -62,9 +66,16 @@ var (
 type Agent struct {
 	*acp.Agent
 
-	mu        sync.RWMutex
-	modelsCmd string
-	env       map[string]string
+	mu              sync.RWMutex
+	modelsCmd       string
+	env             map[string]string
+	language        core.Language
+	refusalFallback []string
+	providers       []core.ProviderConfig
+	activeIdx       int
+	modelPinned     bool
+	lastStatsModel  string
+	doctorRun       DoctorRunner
 
 	// modelsRun executes `models list --format json`. Nil uses the
 	// real Devin binary. Wrappers and tests inject a runner through
@@ -116,7 +127,12 @@ func (a *Agent) CompressCommand() string { return "/compact" }
 //     thought_level config option after the model.
 func New(opts map[string]any) (core.Agent, error) {
 	opts = applyDevinDefaults(opts)
+	rawModel := strings.TrimSpace(stringOpt(opts["model"]))
 	rawEffort := strings.TrimSpace(stringOpt(opts["reasoning_effort"]))
+	lang := core.NormalizeLanguageString(stringOpt(opts["language"]))
+	refusalFallback := parseRefusalFallback(opts["refusal_fallback"])
+	providers := parseProvidersOpt(opts["providers"])
+	activeProvider := strings.TrimSpace(stringOpt(opts["active_provider"]))
 	delete(opts, "reasoning_effort")
 	a, err := acp.New(opts)
 	if err != nil {
@@ -127,14 +143,28 @@ func New(opts map[string]any) (core.Agent, error) {
 		return a, nil
 	}
 	agent := &Agent{
-		Agent:     base,
-		modelsCmd: strings.TrimSpace(stringOpt(opts["models_cmd"])),
-		env:       envMap(opts["env"]),
+		Agent:           base,
+		modelsCmd:       strings.TrimSpace(stringOpt(opts["models_cmd"])),
+		env:             envMap(opts["env"]),
+		language:        lang,
+		refusalFallback: refusalFallback,
+		providers:       providers,
+		activeIdx:       -1,
+		modelPinned:     rawModel != "",
+	}
+	if activeProvider != "" {
+		agent.SetActiveProvider(activeProvider)
 	}
 	agent.FallbackReasoningEfforts = append([]string(nil), devinEfforts...)
 	agent.CompactCommand = "/compact"
 	agent.CompactionNotifyMethod = "_cognition.ai/compaction"
 	agent.ShowModelDisplayName = true
+	agent.SoftPreemptMidTurn = true
+	agent.SystemPrompt = buildDevinSystemPrompt(lang)
+	agent.TextFilterFactory = newDevinTextFilter
+	agent.VendorNotificationHandler = agent.handleVendorNotification
+	agent.SessionUpdateMetaHandler = handleSessionUpdateMeta
+	agent.SpawnEnv = agent.spawnEnv
 	agent.ModelValueResolver = agent.resolveModelValue
 	agent.setProbeCommand(opts)
 	if rawEffort != "" {
@@ -204,9 +234,28 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	a.mu.RLock()
 	cmd := a.modelsCmd
+	lang := a.language
+	refusalFallback := append([]string(nil), a.refusalFallback...)
+	providers := cloneProviderConfigs(a.providers)
+	activeName := ""
+	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
+		activeName = a.providers[a.activeIdx].Name
+	}
 	a.mu.RUnlock()
 	if cmd != "" {
 		opts["models_cmd"] = cmd
+	}
+	if lang != "" {
+		opts["language"] = string(lang)
+	}
+	if len(refusalFallback) > 0 {
+		opts["refusal_fallback"] = refusalFallback
+	}
+	if len(providers) > 0 {
+		opts["providers"] = providers
+	}
+	if activeName != "" {
+		opts["active_provider"] = activeName
 	}
 	return opts
 }

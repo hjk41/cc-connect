@@ -59,6 +59,12 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if a == nil {
 		return nil
 	}
+	a.mu.RLock()
+	pModels := core.GetProviderModels(a.providers, a.activeIdx)
+	a.mu.RUnlock()
+	if len(pModels) > 0 {
+		return pModels
+	}
 	a.loadDiskIfEmpty()
 	if opts, ok := a.cachedModelsFresh(); ok {
 		return opts
@@ -162,6 +168,7 @@ func (a *Agent) modelsEnv() []string {
 	for k, v := range a.env {
 		extra = append(extra, k+"="+v)
 	}
+	extra = append(extra, a.providerAndFallbackEnvLocked()...)
 	return core.MergeEnv(os.Environ(), extra)
 }
 

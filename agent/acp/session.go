@@ -109,10 +109,21 @@ type acpSession struct {
 
 	// createdFresh is true after session/new. A resumed session does not
 	// get promptPrefix, which is only for the first turn of a new session.
-	createdFresh bool
-	promptPrefix string
-	prefixed     atomic.Bool
-	closeOnce    sync.Once
+	createdFresh    bool
+	systemPrompt    string
+	sawSystemPrompt atomic.Bool
+	promptPrefix    string
+	prefixed        atomic.Bool
+
+	softPreemptMidTurn bool
+	preemptMu          sync.Mutex
+	preemptPrompts     []string
+
+	textFilterMu        sync.Mutex
+	textFilter          TextChunkFilter
+	vendorNotifyHandler func(method string, params json.RawMessage) []core.Event
+	updateMetaHandler   func(sessionID string, params json.RawMessage) []core.Event
+	closeOnce           sync.Once
 
 	// modeAliases rewrites user mode names before they are matched
 	// against the modes this session advertised. Copied at start.
@@ -178,6 +189,11 @@ type acpSessionConfig struct {
 	compactionNotifyMethod string
 	showModelName          bool
 	supportsMidTurnPrompt  bool
+	softPreemptMidTurn     bool
+	systemPrompt           string
+	textFilterFactory      func(workDir string) TextChunkFilter
+	vendorNotifyHandler    func(method string, params json.RawMessage) []core.Event
+	updateMetaHandler      func(sessionID string, params json.RawMessage) []core.Event
 	modeAliases            map[string]string
 	promptPrefix           string
 	callbacks              sessionCallbacks // may be nil
@@ -205,8 +221,15 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 		compactCommand:         cfg.compactCommand,
 		compactionNotifyMethod: cfg.compactionNotifyMethod,
 		showModelDisplayName:   cfg.showModelName,
+		softPreemptMidTurn:     cfg.softPreemptMidTurn,
+		systemPrompt:           strings.TrimSpace(cfg.systemPrompt),
+		vendorNotifyHandler:    cfg.vendorNotifyHandler,
+		updateMetaHandler:      cfg.updateMetaHandler,
 		promptPrefix:           strings.TrimSpace(cfg.promptPrefix),
 		updateNotify:           make(chan struct{}, 1),
+	}
+	if cfg.textFilterFactory != nil {
+		s.textFilter = cfg.textFilterFactory(absWorkDir)
 	}
 	s.alive.Store(true)
 	s.midTurnSupported.Store(cfg.supportsMidTurnPrompt)
@@ -614,7 +637,12 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 		return
 	}
 	if method != "session/update" {
-		// Vendor extensions ("_cognition.ai/...") are not user-visible.
+		if s.vendorNotifyHandler != nil && !s.replaying.Load() {
+			for _, ev := range s.vendorNotifyHandler(method, params) {
+				s.emit(ev)
+			}
+			return
+		}
 		if strings.HasPrefix(method, "_") {
 			slog.Debug("acp: ignoring vendor notification", "method", method)
 			return
@@ -632,6 +660,7 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 	sid := s.currentACPSessionID()
 	slog.Debug("acp: session/update", "session_id", sid, "params_bytes", len(params))
 	if s.replaying.Load() {
+		s.maybeNoteReplayedSystemPrompt(params)
 		return
 	}
 	if s.promptInFlight.Load() > 0 && isTransientProviderErrorChunk(params) {
@@ -639,6 +668,11 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 		return
 	}
 	events := mapSessionUpdate(sid, params)
+	if s.updateMetaHandler != nil {
+		if metaEvs := s.updateMetaHandler(sid, params); len(metaEvs) > 0 {
+			events = append(metaEvs, events...)
+		}
+	}
 	if kind, update, _ := peekSessionUpdate(params); kind == "tool_call_update" {
 		events = s.refineToolUpdateEvents(update, events)
 	}
@@ -647,7 +681,11 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 		if ev.Type == core.EventToolResult && toolName != "" {
 			ev.ToolName = toolName
 		}
-		if ev.Type == core.EventText && ev.Content != "" {
+		if ev.Type == core.EventText {
+			ev.Content = s.pushTextFilter(ev.Content)
+			if ev.Content == "" {
+				continue
+			}
 			hasVisible = true
 		}
 		s.emit(ev)
@@ -1044,7 +1082,17 @@ func (s *acpSession) SteerUserInput(prompt string) (bool, error) {
 	if !s.alive.Load() {
 		return false, fmt.Errorf("acp: session closed")
 	}
-	if s.promptInFlight.Load() == 0 || !s.midTurnSupported.Load() {
+	if s.promptInFlight.Load() == 0 {
+		return false, nil
+	}
+	if !s.midTurnSupported.Load() {
+		if s.softPreemptMidTurn {
+			prepared, _ := s.preparePrompt(prompt, "", nil, nil)
+			if err := s.enqueueSoftPreempt(prepared); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
 		return false, nil
 	}
 	sid := s.currentACPSessionID()
@@ -1066,13 +1114,19 @@ func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAt
 	// /ps injects a supplement while a turn is already running. For servers
 	// that advertise mid-turn prompt support, send concurrently without waiting
 	// for sendMu (which is held by the active outer turn).
-	if s.promptInFlight.Load() > 0 && s.midTurnSupported.Load() {
-		sid := s.currentACPSessionID()
-		if sid == "" {
-			return fmt.Errorf("acp: no agent session id")
+	if s.promptInFlight.Load() > 0 {
+		if s.midTurnSupported.Load() {
+			sid := s.currentACPSessionID()
+			if sid == "" {
+				return fmt.Errorf("acp: no agent session id")
+			}
+			prepared, blocks := s.preparePrompt(prompt, messageID, images, files)
+			return s.dispatchMidTurnPrompt(sid, prepared, blocks)
 		}
-		prepared, blocks := s.preparePrompt(prompt, messageID, images, files)
-		return s.dispatchMidTurnPrompt(sid, prepared, blocks)
+		if s.softPreemptMidTurn {
+			prepared, _ := s.preparePrompt(prompt, messageID, images, files)
+			return s.enqueueSoftPreempt(prepared)
+		}
 	}
 
 	s.sendMu.Lock()
@@ -1111,38 +1165,71 @@ func (s *acpSession) preparePrompt(prompt, messageID string, images []core.Image
 		// inline image blocks. Save the bytes and reference the path.
 		prompt = s.appendImageRefs(prompt, images)
 	}
-	if s.createdFresh && s.promptPrefix != "" && s.prefixed.CompareAndSwap(false, true) {
-		if strings.TrimSpace(prompt) == "" {
-			prompt = s.promptPrefix
-		} else {
-			prompt = s.promptPrefix + "\n\n" + prompt
+	if s.prefixed.CompareAndSwap(false, true) {
+		var prefixes []string
+		if s.systemPrompt != "" && (s.createdFresh || !s.sawSystemPrompt.Load()) {
+			prefixes = append(prefixes, "<system-reminder>\n"+s.systemPrompt+"\n</system-reminder>")
+		}
+		if s.createdFresh && s.promptPrefix != "" {
+			prefixes = append(prefixes, s.promptPrefix)
+		}
+		if len(prefixes) > 0 {
+			joined := strings.Join(prefixes, "\n\n")
+			if strings.TrimSpace(prompt) == "" {
+				prompt = joined
+			} else {
+				prompt = joined + "\n\n" + prompt
+			}
 		}
 	}
 	return prompt, buildPromptBlocks(prompt, images, s.promptImages)
 }
 
 func (s *acpSession) dispatchPrompt(sid, prompt string, blocks []any) error {
-	params := map[string]any{
-		"sessionId": sid,
-		"prompt":    blocks,
-	}
 	slog.Debug("acp: sending session/prompt", "session_id", sid, "prompt_len", len(prompt))
 	if s.isCompactPrompt(prompt) {
 		s.resetCompaction()
 	}
 	s.promptInFlight.Add(1)
-	res, err := s.tr.call(s.ctx, "session/prompt", params)
-	if err != nil && !s.isCompactPrompt(prompt) && s.alive.Load() && s.ctx.Err() == nil && isRecoverableProviderUnavailable(err) {
-		res, err = s.recoverProviderUnavailable(sid)
+	curPrompt := prompt
+	curBlocks := blocks
+	var res json.RawMessage
+	var err error
+	for {
+		params := map[string]any{
+			"sessionId": sid,
+			"prompt":    curBlocks,
+		}
+		res, err = s.tr.call(s.ctx, "session/prompt", params)
+		if nextSupplement := s.takeSoftPreemptPrompt(); nextSupplement != "" && s.alive.Load() && s.ctx.Err() == nil {
+			slog.Info("acp: continuing turn with soft-preempted mid-turn prompt", "session_id", sid)
+			curPrompt = "[User mid-turn instruction update — incorporate this and continue from your progress so far]:\n" + nextSupplement
+			curBlocks = buildPromptBlocks(curPrompt, nil, false)
+			continue
+		}
+		if err != nil && !s.isCompactPrompt(curPrompt) && s.alive.Load() && s.ctx.Err() == nil && isRecoverableProviderUnavailable(err) {
+			res, err = s.recoverProviderUnavailable(sid)
+			if nextSupplement := s.takeSoftPreemptPrompt(); nextSupplement != "" && s.alive.Load() && s.ctx.Err() == nil {
+				curPrompt = "[User mid-turn instruction update — incorporate this and continue from your progress so far]:\n" + nextSupplement
+				curBlocks = buildPromptBlocks(curPrompt, nil, false)
+				continue
+			}
+		}
+		break
 	}
 	if err != nil {
+		_, _ = s.flushTextFilter()
 		s.promptInFlight.Add(-1)
 		s.emit(core.Event{Type: core.EventError, Error: err})
 		return fmt.Errorf("acp: session/prompt: %w", err)
 	}
 	slog.Debug("acp: session/prompt response", "session_id", sid, "response_len", len(res), "response", string(res))
 	inTok, outTok, cacheRead := s.absorbPromptResult(res)
-	s.waitForCompaction(prompt)
+	s.waitForCompaction(curPrompt)
+	tail, attachments := s.flushTextFilter()
+	if tail != "" {
+		s.emit(core.Event{Type: core.EventText, Content: tail, SessionID: sid})
+	}
 	// Text was streamed via session/update; engine aggregates EventText.
 	// Keep the in-flight mark until after EventResult is queued so a text
 	// chunk racing in from the read loop is not mistaken for out-of-turn
@@ -1154,6 +1241,7 @@ func (s *acpSession) dispatchPrompt(sid, prompt string, blocks []any) error {
 		InputTokens:          inTok,
 		OutputTokens:         outTok,
 		CacheReadInputTokens: cacheRead,
+		AttachmentPaths:      attachments,
 	})
 	s.promptInFlight.Add(-1)
 	return nil
