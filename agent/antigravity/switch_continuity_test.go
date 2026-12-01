@@ -23,7 +23,7 @@ func TestModeSwitch_ResumeLaunchAppliesSelectedMode(t *testing.T) {
 		t.Fatal("resume identity lost")
 	}
 	s := session.(*antigravitySession)
-	args := s.buildAntigravityArgs(s.CurrentSessionID(), true, s.mode, "", "hello")
+	args := s.buildAntigravityArgs(s.CurrentSessionID(), true, s.mode, "", "", "", "hello")
 	foundID := false
 	for _, arg := range args {
 		if arg == "resume-id" {

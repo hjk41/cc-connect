@@ -79,8 +79,9 @@ func TestAntigravityValidateModelAndMode(t *testing.T) {
 }
 
 func TestAntigravityReasoningDoctorToolsSnapshot(t *testing.T) {
+	fakeAgy := writeFakeAgy(t, "  --effort <low|medium|high|xhigh>  Reasoning effort\n", "")
 	a := &Agent{
-		cmd:          "/Users/hct/.local/bin/agy",
+		cmd:          fakeAgy,
 		workDir:      t.TempDir(),
 		mode:         "yolo",
 		model:        "gemini-4-neon-high",
@@ -89,21 +90,23 @@ func TestAntigravityReasoningDoctorToolsSnapshot(t *testing.T) {
 		cliExtraArgs: []string{"--extra"},
 	}
 
-	if a.CLIBinaryName() != "agy" || a.CLIDisplayName() != "Antigravity" {
+	if strings.TrimSuffix(a.CLIBinaryName(), ".exe") != "agy" || a.CLIDisplayName() != "Antigravity" {
 		t.Fatalf("doctor info = (%q, %q)", a.CLIBinaryName(), a.CLIDisplayName())
 	}
 
-	if got := a.AvailableReasoningEfforts(); !reflect.DeepEqual(got, defaultAntigravityEfforts) {
-		t.Fatalf("default efforts = %v", got)
+	wantEfforts := []string{"low", "medium", "high", "xhigh"}
+	if got := a.AvailableReasoningEfforts(); !reflect.DeepEqual(got, wantEfforts) {
+		t.Fatalf("AvailableReasoningEfforts = %v, want %v", got, wantEfforts)
 	}
 	a.SetReasoningEffort("XHIGH")
 	if a.GetReasoningEffort() != "xhigh" {
 		t.Fatalf("GetReasoningEffort = %q, want xhigh", a.GetReasoningEffort())
 	}
 	a.SetReasoningEffort("bogus")
-	if a.GetReasoningEffort() != "xhigh" {
-		t.Fatalf("unknown effort should not overwrite current; got %q", a.GetReasoningEffort())
+	if a.GetReasoningEffort() != "" {
+		t.Fatalf("unknown effort should clear reasoning effort; got %q", a.GetReasoningEffort())
 	}
+	a.SetReasoningEffort("XHIGH")
 
 	if err := a.AddAllowedTools("read_file", "READ_FILE", "run_command"); err != nil {
 		t.Fatalf("AddAllowedTools: %v", err)

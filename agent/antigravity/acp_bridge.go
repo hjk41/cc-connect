@@ -46,8 +46,6 @@ var (
 	_ core.AgentSessionCanceller    = (*agyACPSession)(nil)
 )
 
-var defaultAntigravityEfforts = []string{"low", "medium", "high", "xhigh"}
-
 // -- AgentDoctorInfo --
 
 func (a *Agent) CLIBinaryName() string {
@@ -142,55 +140,7 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	return opts
 }
 
-// -- ReasoningEffortSwitcher & ResumeReasoningApplier --
-
-func (a *Agent) SetReasoningEffort(effort string) {
-	trimmed := strings.TrimSpace(effort)
-	if trimmed == "" {
-		a.mu.Lock()
-		a.effort = ""
-		a.mu.Unlock()
-		slog.Info("antigravity: reasoning effort cleared")
-		return
-	}
-	canonical := matchAntigravityEffort(trimmed, a.AvailableReasoningEfforts())
-	if canonical == "" {
-		slog.Warn("antigravity: ignoring unknown reasoning_effort", "value", trimmed)
-		return
-	}
-	a.mu.Lock()
-	a.effort = canonical
-	a.mu.Unlock()
-	if sess := a.activeACP.Load(); sess != nil {
-		sess.SetLiveReasoningEffort(canonical)
-	}
-	slog.Info("antigravity: reasoning effort changed", "effort", canonical)
-}
-
-func (a *Agent) GetReasoningEffort() string {
-	a.mu.RLock()
-	effort := strings.TrimSpace(a.effort)
-	a.mu.RUnlock()
-	if effort != "" {
-		return effort
-	}
-	if sess := a.activeACP.Load(); sess != nil {
-		if live := sess.GetReasoningEffort(); live != "" {
-			return live
-		}
-	}
-	return ""
-}
-
-func (a *Agent) AvailableReasoningEfforts() []string {
-	a.mu.RLock()
-	learned := append([]string(nil), a.thoughtLevels...)
-	a.mu.RUnlock()
-	if len(learned) > 0 {
-		return learned
-	}
-	return append([]string(nil), defaultAntigravityEfforts...)
-}
+// -- ResumeReasoningApplier --
 
 func (a *Agent) AppliesReasoningOnResume() bool { return true }
 
@@ -391,6 +341,16 @@ func (a *Agent) ValidateSessionID(ctx context.Context, sessionID string) bool {
 	if a.checkSupportsACP(ctx) {
 		if admin := a.acpAdmin(); admin != nil && admin.ValidateSessionID(ctx, sessionID) {
 			return true
+		}
+	}
+	if cliDir, err := agyCLIDir(); err == nil {
+		if sessions, found, err := listAgyConversations(cliDir, a.GetWorkDir()); found && err == nil {
+			for _, s := range sessions {
+				if s.ID == sessionID {
+					return true
+				}
+			}
+			return false
 		}
 	}
 	sessions, err := listAntigravitySessions(a.GetWorkDir())
