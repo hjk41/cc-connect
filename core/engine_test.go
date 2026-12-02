@@ -1282,18 +1282,26 @@ func TestProcessInteractiveEvents_SuppressesDuplicateSideChannelText(t *testing.
 func TestProcessInteractiveEvents_MessageSentHookRunsAfterPlatformSend(t *testing.T) {
 	dir := t.TempDir()
 	sentMarker := filepath.Join(dir, "sent")
-	hookMarker := filepath.Join(dir, "hook")
+	var hookObservedSend atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := os.Stat(sentMarker); err == nil {
+			hookObservedSend.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
 	p := &sendMarkerPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "test"},
 		marker:             sentMarker,
 	}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	e.SetHooks(NewHookManager("test", []HookConfig{{
-		Event:   "message.sent",
-		Type:    "command",
-		Command: "test -f " + sentMarker + " && touch " + hookMarker,
-		Async:   boolPtr(false),
-	}}, "sh", "-c", ""))
+		Event: "message.sent",
+		Type:  "http",
+		URL:   srv.URL,
+		Async: boolPtr(false),
+	}}, "", "", ""))
 	sessionKey := "test:user1"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	agentSession := newControllableSession("s1")
@@ -1303,8 +1311,8 @@ func TestProcessInteractiveEvents_MessageSentHookRunsAfterPlatformSend(t *testin
 	agentSession.events <- Event{Type: EventResult, Content: "answer", Done: true}
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
 
-	if _, err := os.Stat(hookMarker); err != nil {
-		t.Fatalf("message.sent hook did not observe completed platform send: %v", err)
+	if !hookObservedSend.Load() {
+		t.Fatal("message.sent hook did not observe completed platform send")
 	}
 }
 
@@ -1317,16 +1325,21 @@ func (p *failingSendPlatform) Send(context.Context, any, string) error {
 }
 
 func TestProcessInteractiveEvents_MessageSentHookSkippedOnSendFailure(t *testing.T) {
-	dir := t.TempDir()
-	hookMarker := filepath.Join(dir, "hook")
+	var hookFired atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hookFired.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
 	p := &failingSendPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	e.SetHooks(NewHookManager("test", []HookConfig{{
-		Event:   "message.sent",
-		Type:    "command",
-		Command: "touch " + hookMarker,
-		Async:   boolPtr(false),
-	}}, "sh", "-c", ""))
+		Event: "message.sent",
+		Type:  "http",
+		URL:   srv.URL,
+		Async: boolPtr(false),
+	}}, "", "", ""))
 	sessionKey := "test:user1"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	agentSession := newControllableSession("s1")
@@ -1336,7 +1349,7 @@ func TestProcessInteractiveEvents_MessageSentHookSkippedOnSendFailure(t *testing
 	agentSession.events <- Event{Type: EventResult, Content: "answer", Done: true}
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
 
-	if _, err := os.Stat(hookMarker); err == nil {
+	if hookFired.Load() {
 		t.Fatal("message.sent hook fired even though platform send failed")
 	}
 }
@@ -1344,18 +1357,26 @@ func TestProcessInteractiveEvents_MessageSentHookSkippedOnSendFailure(t *testing
 func TestProcessInteractiveEvents_MessageSentHookRunsAfterSendOnChannelClose(t *testing.T) {
 	dir := t.TempDir()
 	sentMarker := filepath.Join(dir, "sent")
-	hookMarker := filepath.Join(dir, "hook")
+	var hookObservedSend atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := os.Stat(sentMarker); err == nil {
+			hookObservedSend.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
 	p := &sendMarkerPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "test"},
 		marker:             sentMarker,
 	}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	e.SetHooks(NewHookManager("test", []HookConfig{{
-		Event:   "message.sent",
-		Type:    "command",
-		Command: "test -f " + sentMarker + " && touch " + hookMarker,
-		Async:   boolPtr(false),
-	}}, "sh", "-c", ""))
+		Event: "message.sent",
+		Type:  "http",
+		URL:   srv.URL,
+		Async: boolPtr(false),
+	}}, "", "", ""))
 	sessionKey := "test:user1"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	// receiptAgentSession closes its event channel at most once, so the
@@ -1370,22 +1391,27 @@ func TestProcessInteractiveEvents_MessageSentHookRunsAfterSendOnChannelClose(t *
 	_ = agentSession.Close()
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
 
-	if _, err := os.Stat(hookMarker); err != nil {
-		t.Fatalf("message.sent hook did not observe completed platform send on channel close: %v", err)
+	if !hookObservedSend.Load() {
+		t.Fatal("message.sent hook did not observe completed platform send on channel close")
 	}
 }
 
 func TestProcessInteractiveEvents_MessageSentHookSkippedOnSendFailureOnChannelClose(t *testing.T) {
-	dir := t.TempDir()
-	hookMarker := filepath.Join(dir, "hook")
+	var hookFired atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hookFired.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
 	p := &failingSendPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	e.SetHooks(NewHookManager("test", []HookConfig{{
-		Event:   "message.sent",
-		Type:    "command",
-		Command: "touch " + hookMarker,
-		Async:   boolPtr(false),
-	}}, "sh", "-c", ""))
+		Event: "message.sent",
+		Type:  "http",
+		URL:   srv.URL,
+		Async: boolPtr(false),
+	}}, "", "", ""))
 	sessionKey := "test:user1"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	// receiptAgentSession closes its event channel at most once, so the
@@ -1398,7 +1424,7 @@ func TestProcessInteractiveEvents_MessageSentHookSkippedOnSendFailureOnChannelCl
 	_ = agentSession.Close()
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
 
-	if _, err := os.Stat(hookMarker); err == nil {
+	if hookFired.Load() {
 		t.Fatal("message.sent hook fired on channel close even though platform send failed")
 	}
 }
