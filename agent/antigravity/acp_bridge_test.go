@@ -392,6 +392,9 @@ func TestAgyACPElicitationLiveControlsAndToolAllowlist(t *testing.T) {
 
 func TestAgyACPIdleTimeoutExtendsOnProgressAndHonorsExplicitCap(t *testing.T) {
 	origDefault := agyACPDefaultTurnTimeout
+	if origDefault < 2*time.Hour {
+		t.Fatalf("agyACPDefaultTurnTimeout = %v, want >= 2h to avoid killing long background waits", origDefault)
+	}
 	agyACPDefaultTurnTimeout = 120 * time.Millisecond
 	t.Cleanup(func() { agyACPDefaultTurnTimeout = origDefault })
 

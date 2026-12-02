@@ -175,6 +175,9 @@ the trailing marker before delivery:
 - If you wrote reasoning before the marker, the stripped reasoning is still
   delivered as a normal reply (the marker only suppresses itself, not the
   surrounding text).
+- Do NOT emit ` + "`NO_REPLY`" + ` as an intermediate pause while waiting for background
+  tasks or subagents inside an active turn — reserve it strictly for the final
+  reply of a turn that should deliver nothing to the user.
 Use this sparingly; when in doubt, send a brief reply instead.
 `
 

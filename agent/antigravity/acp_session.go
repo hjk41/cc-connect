@@ -63,7 +63,11 @@ func (e *agyACPRPCError) Error() string {
 }
 
 var (
-	agyACPDefaultTurnTimeout = 15 * time.Minute
+	// Align with core's defaultEventIdleTimeout (2h): Antigravity turns often
+	// wait silently on background shell tasks, subagents, or CI watches for
+	// 15–45+ minutes without emitting intermediate ACP session/update events.
+	// Explicit timeout_mins still enforces a hard wall-clock cap.
+	agyACPDefaultTurnTimeout = 2 * time.Hour
 	agyACPSettlementTimeout  = 45 * time.Second
 )
 

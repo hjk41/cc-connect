@@ -6025,6 +6025,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var segmentStart int            // index into textParts: text before this has been sent/displayed
 	var silentBoundary int          // index into textParts marking latest hidden tool/thinking boundary
 	var pendingSilentSegment string // hold a possible final marker until the next event
+	var sawSilentSegment bool       // true when a standalone NO_REPLY segment was suppressed this turn
 	silentHold := false             // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
 	waitStart := time.Now()
@@ -6035,7 +6036,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var cardMessageID any
 	var partialText string
 	var richSegmentStart int
-	richCardText := func() string { return partialText[richSegmentStart:] }
+	richCardText := func() string {
+		cleaned, _ := stripSilentLines(partialText[richSegmentStart:])
+		return cleaned
+	}
+	dropPendingSilentAtBoundary := func() {
+		if pendingSilentSegment != "" {
+			sawSilentSegment = true
+			pendingSilentSegment = ""
+		}
+	}
 	triggerAutoCompress := false
 	pendingSend := sendDone
 
@@ -6065,6 +6075,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 	sendWorkspace := func(p Platform, replyCtx any, content string) {
 		e.sendForWorkspace(p, replyCtx, content, workspaceDir)
+	}
+	sendFlushedSegment := func(p Platform, replyCtx any, segment string) {
+		if isSilentReply(segment) {
+			sawSilentSegment = true
+			return
+		}
+		if cleaned, ok := stripSilentLines(segment); ok {
+			sawSilentSegment = true
+			segment = cleaned
+		}
+		if strings.TrimSpace(segment) == "" {
+			return
+		}
+		for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
+			sendWorkspace(p, replyCtx, chunk)
+		}
 	}
 	sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
 		return e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
@@ -6309,6 +6335,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			textParts = nil
 			segmentStart = 0
 			silentBoundary = 0
+			pendingSilentSegment = ""
+			sawSilentSegment = false
 			silentHold = false
 			partialText = ""
 			cardAnswerText.Reset()
@@ -6319,6 +6347,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if isEllipsisOnly(event.Content) {
 				break
 			}
+			dropPendingSilentAtBoundary()
 			if hasRichCard {
 				// When thinking messages are suppressed, skip card creation.
 				if !e.display.ThinkingMessages {
@@ -6367,9 +6396,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					} else {
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
+							sendFlushedSegment(p, replyCtx, segment)
 						}
 					}
 					segmentStart = len(textParts)
@@ -6390,9 +6417,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if !previewActive {
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
+							sendFlushedSegment(p, replyCtx, segment)
 						}
 					}
 					segmentStart = len(textParts)
@@ -6413,6 +6438,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			toolCount++
+			dropPendingSilentAtBoundary()
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
 				if !e.display.ToolMessages {
@@ -6454,9 +6480,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					} else {
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
+							sendFlushedSegment(p, replyCtx, segment)
 						}
 					}
 					segmentStart = len(textParts)
@@ -6502,9 +6526,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if !previewActive {
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
+							sendFlushedSegment(p, replyCtx, segment)
 						}
 					}
 					segmentStart = len(textParts)
@@ -6616,18 +6638,49 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				content = stripAgentFooterLines(content)
 			}
 			if pendingSilentSegment != "" {
-				// A following text chunk proves the marker was part of
-				// ordinary content, so restore it before rendering.
-				content = pendingSilentSegment + content
+				if isSilentReply(content) {
+					// Repeated standalone NO_REPLY pause (e.g. reactive background
+					// task wait): drop the earlier pause and keep holding.
+					sawSilentSegment = true
+					pendingSilentSegment = content
+					continue
+				}
+				prevEndedLine := len(textParts) == 0 || strings.HasSuffix(textParts[len(textParts)-1], "\n")
+				markerWasStandaloneLine := prevEndedLine ||
+					strings.HasPrefix(pendingSilentSegment, "\n") ||
+					strings.HasPrefix(pendingSilentSegment, "\r") ||
+					strings.HasSuffix(pendingSilentSegment, "\n") ||
+					strings.HasPrefix(content, "\n") ||
+					strings.HasPrefix(content, "\r")
+				if markerWasStandaloneLine {
+					// Standalone NO_REPLY line before ordinary content: discard the
+					// marker rather than prepending it to the user-visible text.
+					sawSilentSegment = true
+					content = strings.TrimLeft(content, "\r\n")
+				} else {
+					// Inline continuation (e.g. `The token "` + `NO_REPLY` + `" is reserved.`):
+					// restore the marker verbatim.
+					content = pendingSilentSegment + content
+				}
 				pendingSilentSegment = ""
 			}
-			// Some agents emit a final, standalone NO_REPLY text segment after
-			// visible narration. Do not append it directly to the previous
-			// segment or render it in a preview; the concatenation would turn
-			// "narration" + "NO_REPLY" into a visible literal marker.
-			if isSilentReply(content) && strings.TrimSpace(strings.Join(textParts, "")) != "" {
+			// Hold standalone NO_REPLY segments (whether leading, mid-turn, or final)
+			// so they never render into previews or flush before tool calls.
+			if isSilentReply(content) {
 				pendingSilentSegment = content
+				sawSilentSegment = true
 				continue
+			}
+			// Strip standalone NO_REPLY lines embedded inside a multi-line text chunk
+			// (e.g. "NO_REPLY\n\nNO_REPLY\n\nFinal answer" emitted between background waits).
+			if strings.Contains(content, "\n") {
+				if cleaned, stripped := stripSilentLines(content); stripped {
+					sawSilentSegment = true
+					if strings.TrimSpace(cleaned) == "" {
+						continue
+					}
+					content = cleaned
+				}
 			}
 			if content != "" && !isEllipsisOnly(content) {
 				// Pre-compute silentHold transition including this chunk so the
@@ -6641,13 +6694,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				prevHold := silentHold
 				silentHold = couldBeSilentPrefix(peekSegment)
 				releasedNow := prevHold && !silentHold
+				releaseText := peekSegment
+				if releasedNow {
+					if cleaned, stripped := stripSilentLines(peekSegment); stripped {
+						sawSilentSegment = true
+						releaseText = cleaned
+					}
+				}
 
 				handledByStreamCard := false
 				if streamCard != nil && !streamCard.Failed() {
 					textParts = append(textParts, content) // always accumulate for history
 					if !silentHold {
 						if releasedNow {
-							cardAnswerText.WriteString(peekSegment)
+							cardAnswerText.WriteString(releaseText)
 						} else {
 							cardAnswerText.WriteString(content)
 						}
@@ -6733,7 +6793,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					} else {
 						if !silentHold && sp.canPreview() {
 							if releasedNow {
-								sp.appendText(peekSegment) // flush all held chunks at once
+								sp.appendText(releaseText) // flush all held chunks at once
 							} else {
 								sp.appendText(content)
 							}
@@ -6957,7 +7017,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				fullResponse = strings.Join(textParts, "")
 			}
 			if fullResponse == "" {
-				if len(event.AttachmentPaths) > 0 {
+				if sawSilentSegment {
+					fullResponse = "NO_REPLY"
+				} else if len(event.AttachmentPaths) > 0 {
 					// The final answer consisted only of citation markup that
 					// the agent adapter stripped. Attachments are the payload,
 					// so suppress the "(empty response)" notice.
@@ -7078,16 +7140,26 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			// Detect NO_REPLY marker on the base response (before indicators/footer are appended).
-			// Three cases:
-			//   1. bare marker (isSilentReply)               → fully silent
-			//   2. trailing marker with non-empty reasoning  → strip marker, deliver reasoning
-			//   3. trailing marker with empty strip result   → fully silent
-			// History records the ORIGINAL baseResponse so the agent retains context of its own
-			// decision; only the outbound platform text gets rewritten/suppressed.
+			// First strip any intermediate/leading/trailing standalone NO_REPLY lines
+			// from mixed content so neither outbound text nor session history retains
+			// repeated NO_REPLY pauses emitted during background waits.
+			isSilent := isSilentReply(baseResponse)
+			if !isSilent {
+				if stripped, ok := stripSilentLines(baseResponse); ok {
+					if strings.TrimSpace(stripped) == "" {
+						isSilent = true
+					} else {
+						baseResponse = stripped
+						cleanResponse = stripped
+					}
+				}
+			}
+
+			// History records the cleaned baseResponse (preserving bare "NO_REPLY" when
+			// the entire turn was silent so the agent retains context of its decision).
 			session.AddHistory("assistant", baseResponse)
 			sessions.Save()
 
-			isSilent := isSilentReply(baseResponse)
 			if !isSilent {
 				if stripped, ok := stripTrailingSilentWithBoundary(baseResponse, textParts, silentBoundary, e.display.HideAgentFooter); ok {
 					if strings.TrimSpace(stripped) == "" {
@@ -19396,14 +19468,94 @@ func stripTrailingSilent(text string) (string, bool) {
 }
 
 // resolveUnsolicitedReply applies NO_REPLY semantics to a background (unsolicited)
-// turn's final text: a bare marker means "deliver nothing" (silent=true); a
-// trailing marker is stripped from otherwise normal content.
+// turn's final text: a bare marker (or repeated standalone markers) means "deliver
+// nothing" (silent=true); standalone marker lines and trailing markers are stripped
+// from otherwise normal content.
 func resolveUnsolicitedReply(text string) (string, bool) {
 	if isSilentReply(text) {
 		return "", true
 	}
+	if stripped, ok := stripSilentLines(text); ok {
+		if strings.TrimSpace(stripped) == "" {
+			return "", true
+		}
+		text = stripped
+	}
 	stripped, ok := stripTrailingSilent(text)
 	return stripped, ok && strings.TrimSpace(stripped) == ""
+}
+
+// stripSilentLines removes standalone NO_REPLY lines outside fenced code blocks
+// and collapses redundant blank lines left behind at removal boundaries. Inline
+// mentions (such as `The token "NO_REPLY" is reserved.`) and fenced code blocks
+// are preserved verbatim.
+func stripSilentLines(text string) (string, bool) {
+	if !strings.Contains(strings.ToUpper(text), "NO_REPLY") {
+		return text, false
+	}
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	out := make([]string, 0, len(lines))
+	stripped := false
+	inFence := false
+	fenceChar := byte(0)
+	fenceLen := 0
+	justRemoved := false
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !inFence {
+			if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+				ch := trimmed[0]
+				n := 0
+				for n < len(trimmed) && trimmed[n] == ch {
+					n++
+				}
+				if n >= 3 {
+					inFence = true
+					fenceChar = ch
+					fenceLen = n
+					out = append(out, line)
+					justRemoved = false
+					continue
+				}
+			}
+			if isSilentReply(line) {
+				stripped = true
+				justRemoved = true
+				continue
+			}
+			if trimmed == "" && justRemoved {
+				if len(out) == 0 || strings.TrimSpace(out[len(out)-1]) == "" {
+					continue
+				}
+			}
+		} else {
+			if len(trimmed) >= fenceLen && trimmed[0] == fenceChar {
+				n := 0
+				for n < len(trimmed) && trimmed[n] == fenceChar {
+					n++
+				}
+				if n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+					inFence = false
+					fenceChar = 0
+					fenceLen = 0
+				}
+			}
+		}
+		out = append(out, line)
+		justRemoved = false
+	}
+	if !stripped {
+		return text, false
+	}
+	for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+		out = out[:len(out)-1]
+	}
+	for len(out) > 0 && strings.TrimSpace(out[0]) == "" {
+		out = out[1:]
+	}
+	return strings.Join(out, "\n"), true
 }
 
 // stripTrailingSilentWithBoundary strips a trailing NO_REPLY marker from
@@ -19440,15 +19592,29 @@ func stripTrailingSilentWithBoundary(baseResponse string, textParts []string, si
 	return baseResponse, false
 }
 
-// couldBeSilentPrefix reports whether the trimmed text is still a case-insensitive
-// prefix of "NO_REPLY". Used during streaming to hold the preview until we know
-// whether the response will resolve to a pure NO_REPLY marker.
+// couldBeSilentPrefix reports whether text consists only of zero or more
+// standalone NO_REPLY / blank lines followed by a case-insensitive prefix of
+// "NO_REPLY". Used during streaming to hold the preview until we know whether
+// the response will resolve to pure silent marker(s).
 func couldBeSilentPrefix(text string) bool {
-	t := strings.TrimSpace(text)
-	if t == "" {
-		return true
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if i < len(lines)-1 {
+			if !isSilentReply(t) {
+				return false
+			}
+			continue
+		}
+		if !strings.HasPrefix("NO_REPLY", strings.ToUpper(t)) {
+			return false
+		}
 	}
-	return strings.HasPrefix("NO_REPLY", strings.ToUpper(t))
+	return true
 }
 
 func isEllipsisOnly(text string) bool {
