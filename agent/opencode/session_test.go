@@ -793,19 +793,29 @@ func TestOpencodeSessionSendSurvivesPreparationFailure(t *testing.T) {
 		if err := s.Send(prompt, "", nil, nil); err != nil {
 			t.Fatalf("Send %d failed although preparation is best effort: %v", i+1, err)
 		}
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.After(5 * time.Second)
+	waitTurn:
 		for {
-			data, _ := os.ReadFile(record)
-			if strings.Contains(string(data), prompt+"\n") {
-				if !strings.Contains(string(data), "--session ses_test") {
-					t.Fatalf("turn did not resume the session: %q", data)
+			select {
+			case ev := <-s.Events():
+				if ev.Type == core.EventError {
+					t.Fatalf("turn %d (%q) emitted unexpected error: %v", i+1, prompt, ev.Error)
 				}
-				break
+				if ev.Type == core.EventResult && ev.Done {
+					break waitTurn
+				}
+			case <-deadline:
+				data, _ := os.ReadFile(record)
+				t.Fatalf("timed out waiting for turn %d (%q) result; record: %q", i+1, prompt, data)
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("prompt %q was never delivered to the opencode process; record: %q", prompt, data)
-			}
-			time.Sleep(10 * time.Millisecond)
+		}
+		s.wg.Wait()
+		data, _ := os.ReadFile(record)
+		if !strings.Contains(string(data), prompt+"\n") {
+			t.Fatalf("prompt %q was never delivered to the opencode process; record: %q", prompt, data)
+		}
+		if !strings.Contains(string(data), "--session ses_test") {
+			t.Fatalf("turn did not resume the session: %q", data)
 		}
 	}
 
