@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,16 @@ func TestMsgReasoningDefaultAgentAgnostic(t *testing.T) {
 	// still ensures no concrete agent name (e.g. Codex) leaks into it.
 	if !strings.Contains(messages[MsgReasoningDefault][LangEnglish], "using default") {
 		t.Fatal(messages[MsgReasoningDefault][LangEnglish])
+	}
+}
+
+func TestAgentTurnReleaseResetUsesLocalizedRetryMessage(t *testing.T) {
+	for _, lang := range []Language{LangEnglish, LangChinese} {
+		e := &Engine{i18n: NewI18n(lang)}
+		got, class := e.agentErrorReply(errors.Join(ErrAgentTurnReleaseReset, errors.New("internal detail")))
+		if class != "agent_turn_release_reset" || got != e.i18n.T(MsgAgentTurnReleaseReset) {
+			t.Fatalf("lang=%s: reply=%q class=%q", lang, got, class)
+		}
 	}
 }
 
