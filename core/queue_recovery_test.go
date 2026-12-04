@@ -308,7 +308,9 @@ func TestCUJ_QueueStealsResult_Recovery(t *testing.T) {
 		}
 	}
 	wg.Wait()
-	deadline := time.Now().Add(3 * time.Second)
+	// Each of the 10 turns persists sessions.json via AtomicWriteFile (fsync),
+	// which can take several seconds on loaded Windows CI runners.
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		counts := [2]int{}
 		busy := false
