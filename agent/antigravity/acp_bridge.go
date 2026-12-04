@@ -30,12 +30,16 @@ var (
 	_ core.AgentDoctorInfo                 = (*Agent)(nil)
 	_ core.WorkspaceAgentOptionSnapshotter = (*Agent)(nil)
 	_ core.PlatformPromptInjector          = (*Agent)(nil)
+	_ core.SystemPromptSupporter           = (*Agent)(nil)
 	_ core.MemoryFileProvider              = (*Agent)(nil)
 	_ core.SkillProvider                   = (*Agent)(nil)
+	_ core.SkillCatalogProvider            = (*Agent)(nil)
 	_ core.CommandProvider                 = (*Agent)(nil)
+	_ core.ContextCompressor               = (*Agent)(nil)
 	_ core.ProviderSwitcher                = (*Agent)(nil)
 	_ core.WorkDirSwitcher                 = (*Agent)(nil)
 	_ core.SessionEnvInjector              = (*Agent)(nil)
+	_ core.UsageReporter                   = (*Agent)(nil)
 
 	_ core.LiveModeSwitcher         = (*agyACPSession)(nil)
 	_ core.LiveReasoningSwitcher    = (*agyACPSession)(nil)
@@ -136,6 +140,12 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if len(a.allowedTools) > 0 {
 		opts["allowed_tools"] = append([]string(nil), a.allowedTools...)
+	}
+	if a.language != "" {
+		opts["language"] = a.language
+	}
+	if a.appendPrompt != "" {
+		opts["append_system_prompt"] = a.appendPrompt
 	}
 	return opts
 }
@@ -308,6 +318,17 @@ func (a *Agent) acpAdmin() *acp.Agent {
 }
 
 func (a *Agent) checkSupportsACP(ctx context.Context) bool {
+	if a.activeACP.Load() != nil {
+		return true
+	}
+	a.acpSupportMu.Lock()
+	if a.acpSupportChecked {
+		ok := a.acpSupportOK
+		a.acpSupportMu.Unlock()
+		return ok
+	}
+	a.acpSupportMu.Unlock()
+
 	a.mu.RLock()
 	cmd := a.cmd
 	extraArgs := append([]string(nil), a.cliExtraArgs...)
@@ -319,7 +340,14 @@ func (a *Agent) checkSupportsACP(ctx context.Context) bool {
 	if strings.TrimSpace(cmd) == "" {
 		return false
 	}
-	return supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv)
+	ok := supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv)
+	if ctx.Err() == nil {
+		a.acpSupportMu.Lock()
+		a.acpSupportChecked = true
+		a.acpSupportOK = ok
+		a.acpSupportMu.Unlock()
+	}
+	return ok
 }
 
 func (a *Agent) GetSessionHistory(ctx context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {

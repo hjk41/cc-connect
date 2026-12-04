@@ -172,6 +172,8 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 
 	slog.Debug("antigravitySession: launching", "resume", isResume, "args", core.RedactArgs(args))
 	cmd := exec.CommandContext(ctx, as.cmd, args...)
+	prepareCmdForKill(cmd)
+	cmd.Cancel = func() error { return forceKillCmd(cmd) }
 	cmd.WaitDelay = 1 * time.Second
 	cmd.Dir = as.workDir
 	env := os.Environ()
