@@ -32,31 +32,36 @@ func init() {
 //   - "yolo":      auto-approve all tools (--dangerously-skip-permissions)
 //   - "plan":      read-only plan mode with terminal sandbox constraints (--sandbox)
 type Agent struct {
-	effort         string // passed as agy --effort
-	workDir        string
-	model          string
-	mode           string
-	cmd            string   // CLI binary name, default "agy"
-	cliExtraArgs   []string // extra args from cmd after the binary name
-	configEnv      []string // env vars from [projects.agent.options.env]
-	timeout        time.Duration
-	providers      []core.ProviderConfig
-	activeIdx      int
-	sessionEnv     []string
-	allowedTools   []string
-	promptPrefix   string
-	thoughtLevels  []string
-	mu             sync.RWMutex
-	activeACP      atomic.Pointer[agyACPSession]
-	acpAdminMu     sync.Mutex
-	acpAdminAgent  *acp.Agent
-	bgCtx          context.Context
-	bgCancel       context.CancelFunc
-	modelsMu       sync.Mutex
-	cachedModels   []core.ModelOption
-	cachedModelsAt time.Time
-	modelsFetching chan struct{}
-	modelsRunner   cliModelsRunner
+	effort            string // passed as agy --effort
+	workDir           string
+	model             string
+	mode              string
+	cmd               string   // CLI binary name, default "agy"
+	cliExtraArgs      []string // extra args from cmd after the binary name
+	configEnv         []string // env vars from [projects.agent.options.env]
+	timeout           time.Duration
+	providers         []core.ProviderConfig
+	activeIdx         int
+	sessionEnv        []string
+	allowedTools      []string
+	promptPrefix      string
+	language          string
+	appendPrompt      string
+	thoughtLevels     []string
+	mu                sync.RWMutex
+	activeACP         atomic.Pointer[agyACPSession]
+	acpSupportMu      sync.Mutex
+	acpSupportChecked bool
+	acpSupportOK      bool
+	acpAdminMu        sync.Mutex
+	acpAdminAgent     *acp.Agent
+	bgCtx             context.Context
+	bgCancel          context.CancelFunc
+	modelsMu          sync.Mutex
+	cachedModels      []core.ModelOption
+	cachedModelsAt    time.Time
+	modelsFetching    chan struct{}
+	modelsRunner      cliModelsRunner
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -68,6 +73,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	effort, _ := opts["reasoning_effort"].(string)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
+	language, _ := opts["language"].(string)
+	appendPrompt, _ := opts["append_system_prompt"].(string)
 	cmd, extraArgs := core.ParseCmdOpts(opts, "agy")
 
 	var timeoutMins int64
@@ -114,6 +121,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		cliExtraArgs: extraArgs,
 		configEnv:    core.ParseConfigEnv(opts),
 		allowedTools: allowedTools,
+		language:     strings.TrimSpace(language),
+		appendPrompt: strings.TrimSpace(appendPrompt),
 		timeout:      timeout,
 		activeIdx:    -1,
 		bgCtx:        bgCtx,
@@ -361,6 +370,8 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	timeout := a.timeout
 	allowedTools := append([]string(nil), a.allowedTools...)
 	promptPrefix := a.promptPrefix
+	lang := core.NormalizeLanguageString(a.language)
+	appendPrompt := a.appendPrompt
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
@@ -371,13 +382,14 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 	a.mu.Unlock()
 
-	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
+	if a.checkSupportsACP(ctx) {
 		onCaps := func(levels []string) {
 			a.mu.Lock()
 			a.thoughtLevels = append([]string(nil), levels...)
 			a.mu.Unlock()
 		}
-		sess, err := newAgyACPSessionWithOptions(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, allowedTools, promptPrefix, onCaps)
+		sysPrompt := buildAntigravitySystemPrompt(lang, promptPrefix, appendPrompt)
+		sess, err := newAgyACPSessionWithOptions(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, allowedTools, promptPrefix, sysPrompt, onCaps)
 		if err != nil {
 			return nil, err
 		}
@@ -496,14 +508,37 @@ func (a *Agent) SkillDirs() []string {
 	if err != nil {
 		absDir = a.workDir
 	}
-	dirs := []string{filepath.Join(absDir, ".gemini", "skills")}
+	dirs := []string{
+		filepath.Join(absDir, ".agents", "skills"),
+		filepath.Join(absDir, ".gemini", "skills"),
+	}
 	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, ".gemini", "skills"))
+		dirs = append(dirs,
+			filepath.Join(home, ".agents", "skills"),
+			filepath.Join(home, ".gemini", "skills"),
+		)
 	}
 	return dirs
 }
 
-func (a *Agent) CompressCommand() string { return "" }
+// CompressCommand advertises native /compact support when running on agy ACP.
+func (a *Agent) CompressCommand() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if a.checkSupportsACP(ctx) {
+		return "/compact"
+	}
+	return ""
+}
+
+// HasSystemPromptSupport implements core.SystemPromptSupporter. When agy ACP is
+// available, cc-connect injects AgentSystemPrompt natively via ACP
+// _meta.antigravity.systemPrompt.append instead of mutating GEMINI.md.
+func (a *Agent) HasSystemPromptSupport() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return a.checkSupportsACP(ctx)
+}
 
 func (a *Agent) ProjectMemoryFile() string {
 	absDir, err := filepath.Abs(a.workDir)

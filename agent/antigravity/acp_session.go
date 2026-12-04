@@ -30,6 +30,8 @@ func supportsAgyACP(ctx context.Context, command string, extraArgs []string, wor
 	cmd := exec.CommandContext(probeCtx, command, append(append([]string{}, extraArgs...), "--version")...)
 	cmd.Dir = workDir
 	cmd.Env = core.MergeEnv(os.Environ(), env)
+	prepareCmdForKill(cmd)
+	cmd.Cancel = func() error { return forceKillCmd(cmd) }
 	cmd.WaitDelay = time.Second
 	output, err := cmd.Output()
 	if err != nil {
@@ -85,10 +87,13 @@ type agyACPSession struct {
 	ctxWindowOverride     int
 	allowedTools          []string
 	promptPrefix          string
+	systemPrompt          string
+	nativeSystemPrompt    bool
 	prefixed              atomic.Bool
 	createdFresh          bool
 	usageMu               sync.Mutex
 	lastUsage             *core.ContextUsage
+	cmd                   *exec.Cmd
 	stdin                 io.WriteCloser
 	writeMu               sync.Mutex
 	stateMu               sync.Mutex
@@ -119,10 +124,10 @@ type agyACPSession struct {
 }
 
 func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
-	return newAgyACPSessionWithOptions(ctx, command, extraArgs, workDir, model, effort, mode, resumeID, env, timeout, window, nil, "", nil)
+	return newAgyACPSessionWithOptions(ctx, command, extraArgs, workDir, model, effort, mode, resumeID, env, timeout, window, nil, "", "", nil)
 }
 
-func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, allowedTools []string, promptPrefix string, onCapabilities func(thoughtLevels []string)) (*agyACPSession, error) {
+func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, allowedTools []string, promptPrefix, systemPrompt string, onCapabilities func(thoughtLevels []string)) (*agyACPSession, error) {
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {
 		return nil, err
@@ -133,6 +138,7 @@ func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs 
 		ctxWindowOverride:  window,
 		allowedTools:       append([]string(nil), allowedTools...),
 		promptPrefix:       strings.TrimSpace(promptPrefix),
+		systemPrompt:       strings.TrimSpace(systemPrompt),
 		waiters:            make(map[string]chan agyACPReply),
 		prompts:            make(map[string]*agyACPPrompt),
 		permissions:        make(map[string]agyACPPermission),
@@ -151,7 +157,10 @@ func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs 
 	cmd := exec.CommandContext(s.ctx, command, args...)
 	cmd.Dir = absDir
 	cmd.Env = core.MergeEnv(os.Environ(), env)
+	prepareCmdForKill(cmd)
+	cmd.Cancel = func() error { return forceKillCmd(cmd) }
 	cmd.WaitDelay = time.Second
+	s.cmd = cmd
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		s.cancel()
@@ -182,7 +191,7 @@ func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs 
 }
 
 func (s *agyACPSession) initializeACP(resumeID string) error {
-	if _, err := s.callACP("initialize", map[string]any{
+	initReply, err := s.callACP("initialize", map[string]any{
 		"protocolVersion": 1,
 		"clientCapabilities": map[string]any{
 			"elicitation": map[string]any{
@@ -190,11 +199,24 @@ func (s *agyACPSession) initializeACP(resumeID string) error {
 			},
 		},
 		"clientInfo": map[string]any{"name": "cc-connect", "version": "1"},
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
+	supportsSystemPromptAppend := acpSupportsSystemPromptAppend(initReply)
+
 	method := "session/new"
 	params := map[string]any{"cwd": s.workDir, "mcpServers": []any{}}
+	if supportsSystemPromptAppend && s.systemPrompt != "" {
+		params["_meta"] = map[string]any{
+			"antigravity": map[string]any{
+				"systemPrompt": map[string]any{
+					"append": s.systemPrompt,
+				},
+			},
+		}
+		s.nativeSystemPrompt = true
+	}
 	if resumeID != "" && resumeID != core.ContinueSession {
 		method = "session/resume"
 		params["sessionId"] = resumeID
@@ -447,7 +469,7 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 	}
 	paths := core.SaveFilesToDisk(s.workDir, messageID, files)
 	prompt = core.AppendFileRefs(prompt, paths)
-	if !midTurn && s.createdFresh && s.promptPrefix != "" && s.prefixed.CompareAndSwap(false, true) {
+	if !midTurn && !s.nativeSystemPrompt && s.createdFresh && s.promptPrefix != "" && s.prefixed.CompareAndSwap(false, true) {
 		if strings.TrimSpace(prompt) == "" {
 			prompt = s.promptPrefix
 		} else {
@@ -571,8 +593,15 @@ func (s *agyACPSession) flushACPText(kind core.EventType) {
 	if s.text.Len() == 0 {
 		return
 	}
-	s.emitACP(core.Event{Type: kind, Content: s.text.String()})
+	content := s.text.String()
 	s.text.Reset()
+	if kind == core.EventThinking {
+		content = strings.TrimRight(content, "\r\n")
+		if strings.TrimSpace(content) == "" {
+			return
+		}
+	}
+	s.emitACP(core.Event{Type: kind, Content: content})
 }
 
 func (s *agyACPSession) acpContextWindow() int {
@@ -725,11 +754,25 @@ func (s *agyACPSession) finishACPTurn() {
 	s.turnDeadline = time.Time{}
 	s.turnSettling = false
 	s.flushACPThought()
-	s.flushACPText(core.EventText)
+	var attachments []string
+	if s.text.Len() > 0 {
+		rawText := s.text.String()
+		s.text.Reset()
+		var cleanText string
+		cleanText, attachments = extractAntigravityAttachments(rawText, s.workDir)
+		if cleanText != "" {
+			s.emitACP(core.Event{Type: core.EventText, Content: cleanText})
+		}
+	}
 	if s.turnError != nil {
 		s.emitACP(core.Event{Type: core.EventError, Error: s.turnError})
 	}
-	event := core.Event{Type: core.EventResult, Done: true, Metadata: map[string]any{"agy_usage_incomplete": s.usageIncomplete}}
+	event := core.Event{
+		Type:            core.EventResult,
+		Done:            true,
+		Metadata:        map[string]any{"agy_usage_incomplete": s.usageIncomplete},
+		AttachmentPaths: attachments,
+	}
 	s.usage.Apply(&event)
 	s.emitACP(event)
 	s.usage = agyACPTokenUsage{}
@@ -780,7 +823,7 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 		}
 	case "tool_call":
 		s.flushACPThought()
-		s.flushACPText(core.EventText)
+		s.flushACPText(core.EventThinking)
 		toolName := firstNonEmptyACP(u.Name, u.Title)
 		if toolName == "invoke_subagent" || toolName == "manage_subagents" || toolName == "swarm" {
 			s.usageIncomplete = true
@@ -880,6 +923,7 @@ func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage
 		return
 	}
 	s.flushACPThought()
+	s.flushACPText(core.EventThinking)
 	key := string(id)
 	s.permissions[key] = agyACPPermission{id: id, options: request.Options}
 	toolInput, rawInputMap := formatACPToolInput(request.Tool.RawInput)
@@ -913,7 +957,11 @@ func (s *agyACPSession) elicitationACP(id json.RawMessage, params json.RawMessag
 	}
 	st.RPCID = id
 	s.flushACPThought()
+	s.flushACPText(core.EventThinking)
 	key := string(id)
+	if s.elicitations == nil {
+		s.elicitations = make(map[string]*agyElicitationState)
+	}
 	s.elicitations[key] = st
 	s.emitACP(core.Event{
 		Type:      core.EventPermissionRequest,
@@ -1356,9 +1404,34 @@ func (s *agyACPSession) Close() error {
 	if s.turnTimer != nil {
 		s.turnTimer.Stop()
 	}
+	cmd := s.cmd
 	s.stateMu.Unlock()
-	_ = s.stdin.Close()
+	if s.stdin != nil {
+		_ = s.stdin.Close()
+	}
+	_ = forceKillCmd(cmd)
 	return s.antigravitySession.Close()
+}
+
+func acpSupportsSystemPromptAppend(initReply json.RawMessage) bool {
+	if len(initReply) == 0 {
+		return false
+	}
+	var init struct {
+		AgentCapabilities struct {
+			Meta struct {
+				Antigravity struct {
+					SystemPrompt struct {
+						Append bool `json:"append"`
+					} `json:"systemPrompt"`
+				} `json:"antigravity"`
+			} `json:"_meta"`
+		} `json:"agentCapabilities"`
+	}
+	if err := json.Unmarshal(initReply, &init); err != nil {
+		return false
+	}
+	return init.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append
 }
 
 // These are disjoint ACP per-prompt counters, not cumulative session totals.

@@ -617,7 +617,7 @@ func TestAgyACPThoughtChunksCoalesceAndFlushAtBoundaries(t *testing.T) {
 	events := drainACPEvents(s.events)
 	wantTypes := []core.EventType{
 		core.EventThinking,
-		core.EventText,
+		core.EventThinking,
 		core.EventToolUse,
 		core.EventToolResult,
 		core.EventThinking,
@@ -636,7 +636,7 @@ func TestAgyACPThoughtChunksCoalesceAndFlushAtBoundaries(t *testing.T) {
 		t.Fatalf("coalesced thinking = %q", events[0].Content)
 	}
 	if events[1].Content != "Reading data.txt" {
-		t.Fatalf("pre-tool text = %q", events[1].Content)
+		t.Fatalf("pre-tool narration = %q", events[1].Content)
 	}
 	if events[4].Content != "double check constraint" {
 		t.Fatalf("trailing thinking = %q", events[4].Content)
@@ -1000,7 +1000,7 @@ func TestAgyACPEndToEndEngineCategories(t *testing.T) {
 
 	var sent []string
 	deadline := time.After(5 * time.Second)
-	for len(sent) < 2 {
+	for len(sent) < 1 {
 		select {
 		case msg := <-p.sent:
 			sent = append(sent, msg)
@@ -1012,6 +1012,8 @@ func TestAgyACPEndToEndEngineCategories(t *testing.T) {
 	var latest core.ProgressCardPayload
 	for {
 		select {
+		case msg := <-p.sent:
+			sent = append(sent, msg)
 		case pl := <-p.payloads:
 			latest = pl
 		case <-time.After(100 * time.Millisecond):
@@ -1022,12 +1024,15 @@ checkPayload:
 	if latest.State != core.ProgressCardStateCompleted {
 		t.Fatalf("card state = %q, want completed", latest.State)
 	}
-	var hasThinking, hasToolUse, hasToolResult bool
+	var hasThinking, hasPreToolNarration, hasToolUse, hasToolResult bool
 	for _, item := range latest.Items {
 		switch item.Kind {
 		case core.ProgressEntryThinking:
 			if strings.Contains(item.Text, "Plan step 1") {
 				hasThinking = true
+			}
+			if strings.Contains(item.Text, "Checking lines now") {
+				hasPreToolNarration = true
 			}
 		case core.ProgressEntryToolUse:
 			if item.Tool == "run_command" && item.Text == "wc -l data.txt" {
@@ -1042,13 +1047,16 @@ checkPayload:
 	if !hasThinking {
 		t.Fatalf("progress card missing thinking item: %+v", latest.Items)
 	}
+	if !hasPreToolNarration {
+		t.Fatalf("progress card missing pre-tool narration demoted to thinking: %+v", latest.Items)
+	}
 	if !hasToolUse {
 		t.Fatalf("progress card missing clean tool use input: %+v", latest.Items)
 	}
 	if !hasToolResult {
 		t.Fatalf("progress card missing clean tool result: %+v", latest.Items)
 	}
-	if sent[0] != "Checking lines now" || !strings.Contains(sent[1], "All done: 3 lines") || strings.Contains(sent[1], "Checking lines now") {
-		t.Fatalf("sent messages = %+v", sent)
+	if len(sent) != 1 || !strings.Contains(sent[0], "All done: 3 lines") || strings.Contains(sent[0], "Checking lines now") {
+		t.Fatalf("sent messages = %+v, want only final answer without pre-tool narration spam", sent)
 	}
 }
