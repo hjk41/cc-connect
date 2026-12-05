@@ -176,6 +176,9 @@ type appServerSession struct {
 	// <= 0 means defaultRequestUserInputTimeout.
 	requestUserInputTimeout time.Duration
 
+	workspaceDependencies workspaceDependenciesConfig
+	workspaceLookupBusy   atomic.Bool
+
 	events       chan core.Event
 	eventsMu     sync.RWMutex // publishers share the lock; Close owns channel closure
 	eventsClosed bool
@@ -250,6 +253,7 @@ func newAppServerSession(
 	url, workDir, model, effort, mode, resumeID, baseURL, modelProvider string,
 	extraEnv []string, codexHome, systemPrompt, appendPrompt, developerPrompt string,
 	allowedTools []string, permissionProfile string, requestUserInputTimeout time.Duration,
+	workspaceDependencies workspaceDependenciesConfig,
 ) (*appServerSession, error) {
 	spec, err := resolveCodexMode(mode)
 	if err != nil {
@@ -273,6 +277,7 @@ func newAppServerSession(
 		promptPreamble:          buildCodexPromptPreamble(systemPrompt, appendPrompt),
 		developerPrompt:         developerPrompt,
 		requestUserInputTimeout: requestUserInputTimeout,
+		workspaceDependencies:   workspaceDependencies,
 		events:                  make(chan core.Event, 128),
 		ctx:                     sessionCtx,
 		cancel:                  cancel,
@@ -455,6 +460,9 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	}
 
 	var resp threadStartResponse
+	if s.workspaceDependenciesEnabled() {
+		params["dynamicTools"] = workspaceDependenciesDynamicTools()
+	}
 	if err := s.request("thread/start", params, &resp); err != nil {
 		return err
 	}
@@ -811,7 +819,7 @@ func (s *appServerSession) rejectForeignServerRequest(rawID json.RawMessage, met
 	case "item/tool/requestUserInput":
 		result = appServerRequestUserInputResponse{Answers: map[string]appServerRequestUserInputAnswer{}}
 	case "item/tool/call":
-		s.handleDynamicToolCall(rawID, paramsRaw)
+		s.rejectDynamicToolCall(rawID)
 		return true
 	}
 	_ = s.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID, "result": result})
@@ -1018,16 +1026,6 @@ func (s *appServerSession) handleRequestUserInput(rawID json.RawMessage, paramsR
 			"result": response,
 		})
 	}()
-}
-
-func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRaw json.RawMessage) {
-	_ = s.writeJSON(map[string]any{
-		"jsonrpc": "2.0", "id": rawID,
-		"result": map[string]any{
-			"success":      false,
-			"contentItems": []map[string]any{{"type": "inputText", "text": "tool not available on this client"}},
-		},
-	})
 }
 
 func appServerRequestUserInputQuestions(input []appServerRequestUserInputQuestion) []core.UserQuestion {
