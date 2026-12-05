@@ -93,6 +93,16 @@ type agyACPSession struct {
 	createdFresh          bool
 	usageMu               sync.Mutex
 	lastUsage             *core.ContextUsage
+	shared                *agyACPProcess
+	sharedBorrowActive    bool
+	sharedDetached        bool
+	inboxMu               sync.Mutex
+	inbox                 []func()
+	inboxClosed           bool
+	inboxWake             chan struct{}
+	inboxStop             chan struct{}
+	inboxStopOnce         sync.Once
+	inboxWg               sync.WaitGroup
 	cmd                   *exec.Cmd
 	stdin                 io.WriteCloser
 	writeMu               sync.Mutex
@@ -128,10 +138,30 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 }
 
 func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, allowedTools []string, promptPrefix, systemPrompt string, onCapabilities func(thoughtLevels []string)) (*agyACPSession, error) {
+	return newAgyACPSessionWithPool(ctx, defaultAgyACPPool, command, extraArgs, workDir, model, effort, mode, resumeID, env, nil, false, timeout, window, allowedTools, promptPrefix, systemPrompt, onCapabilities)
+}
+
+func newAgyACPSessionWithPool(ctx context.Context, pool *agyACPProcessPool, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env, keyEnv []string, hasKeyEnv bool, timeout time.Duration, window int, allowedTools []string, promptPrefix, systemPrompt string, onCapabilities func(thoughtLevels []string)) (*agyACPSession, error) {
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {
 		return nil, err
 	}
+	if pool == nil {
+		pool = defaultAgyACPPool
+	}
+	proc, err := pool.acquire(ctx, agyACPProcessSpec{
+		command:   command,
+		extraArgs: extraArgs,
+		mode:      mode,
+		workDir:   absDir,
+		env:       env,
+		keyEnv:    keyEnv,
+		hasKeyEnv: hasKeyEnv,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	s := &agyACPSession{
 		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
 		effort:             effort,
@@ -139,6 +169,8 @@ func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs 
 		allowedTools:       append([]string(nil), allowedTools...),
 		promptPrefix:       strings.TrimSpace(promptPrefix),
 		systemPrompt:       strings.TrimSpace(systemPrompt),
+		shared:             proc,
+		sharedBorrowActive: true,
 		waiters:            make(map[string]chan agyACPReply),
 		prompts:            make(map[string]*agyACPPrompt),
 		permissions:        make(map[string]agyACPPermission),
@@ -147,39 +179,7 @@ func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs 
 		currentMode:        mode,
 		onCapabilities:     onCapabilities,
 	}
-	args := append(append([]string{}, extraArgs...), "acp")
-	switch mode {
-	case "yolo":
-		args = append(args, "--dangerously-skip-permissions")
-	case "plan":
-		args = append(args, "--sandbox")
-	}
-	cmd := exec.CommandContext(s.ctx, command, args...)
-	cmd.Dir = absDir
-	cmd.Env = core.MergeEnv(os.Environ(), env)
-	prepareCmdForKill(cmd)
-	cmd.Cancel = func() error { return forceKillCmd(cmd) }
-	cmd.WaitDelay = time.Second
-	s.cmd = cmd
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		s.cancel()
-		return nil, err
-	}
-	s.stdin = stdin
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		s.cancel()
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		s.cancel()
-		return nil, fmt.Errorf("antigravity ACP start: %w", err)
-	}
-	s.wg.Add(1)
-	go s.readACP(cmd, stdout)
+	s.startSharedInbox()
 	if err := s.initializeACP(resumeID); err != nil {
 		_ = s.Close()
 		return nil, err
@@ -190,20 +190,85 @@ func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs 
 	return s, nil
 }
 
-func (s *agyACPSession) initializeACP(resumeID string) error {
-	initReply, err := s.callACP("initialize", map[string]any{
-		"protocolVersion": 1,
-		"clientCapabilities": map[string]any{
-			"elicitation": map[string]any{
-				"form": map[string]any{},
-			},
-		},
-		"clientInfo": map[string]any{"name": "cc-connect", "version": "1"},
-	})
-	if err != nil {
-		return err
+func (s *agyACPSession) startSharedInbox() {
+	s.inboxWake = make(chan struct{}, 1)
+	s.inboxStop = make(chan struct{})
+	s.inboxWg.Add(1)
+	go func() {
+		defer s.inboxWg.Done()
+		for {
+			select {
+			case <-s.inboxStop:
+				return
+			case <-s.inboxWake:
+				for {
+					s.inboxMu.Lock()
+					if len(s.inbox) == 0 {
+						s.inboxMu.Unlock()
+						break
+					}
+					fn := s.inbox[0]
+					s.inbox[0] = nil
+					s.inbox = s.inbox[1:]
+					if len(s.inbox) == 0 {
+						s.inbox = nil
+					}
+					s.inboxMu.Unlock()
+					fn()
+				}
+			}
+		}
+	}()
+}
+
+func (s *agyACPSession) enqueueShared(fn func()) {
+	s.inboxMu.Lock()
+	if s.inboxClosed || s.inboxWake == nil {
+		s.inboxMu.Unlock()
+		return
 	}
-	supportsSystemPromptAppend := acpSupportsSystemPromptAppend(initReply)
+	s.inbox = append(s.inbox, fn)
+	s.inboxMu.Unlock()
+	select {
+	case s.inboxWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *agyACPSession) stopSharedInbox() {
+	s.inboxStopOnce.Do(func() {
+		s.inboxMu.Lock()
+		s.inboxClosed = true
+		s.inbox = nil
+		s.inboxMu.Unlock()
+		if s.inboxStop != nil {
+			close(s.inboxStop)
+		}
+	})
+	s.inboxWg.Wait()
+}
+
+func (s *agyACPSession) initializeACP(resumeID string) error {
+	var supportsSystemPromptAppend bool
+	if s.shared != nil {
+		s.shared.mu.Lock()
+		supportsSystemPromptAppend = s.shared.supportsSysPrompt
+		s.shared.mu.Unlock()
+	} else {
+		initReply, err := s.callACP("initialize", map[string]any{
+			"protocolVersion": 1,
+			"clientCapabilities": map[string]any{
+				"elicitation": map[string]any{
+					"form": map[string]any{},
+				},
+			},
+			"clientInfo": map[string]any{"name": "cc-connect", "version": "1"},
+		})
+		if err != nil {
+			return err
+		}
+		supportsSystemPromptAppend = acpSupportsSystemPromptAppend(initReply)
+	}
 
 	method := "session/new"
 	params := map[string]any{"cwd": s.workDir, "mcpServers": []any{}}
@@ -245,6 +310,17 @@ func (s *agyACPSession) initializeACP(resumeID string) error {
 		return fmt.Errorf("antigravity ACP %s returned no session id", method)
 	}
 	s.chatID.Store(created.SessionID)
+	if s.shared != nil {
+		if err := s.shared.attachSession(s, created.SessionID); err != nil {
+			s.stateMu.Lock()
+			s.sharedBorrowActive = false
+			s.stateMu.Unlock()
+			return err
+		}
+		s.stateMu.Lock()
+		s.sharedBorrowActive = false
+		s.stateMu.Unlock()
+	}
 	s.absorbInitMetadata(created.Models, created.ConfigOptions, created.Modes)
 
 	effectiveEffort := strings.TrimSpace(s.effort)
@@ -406,6 +482,9 @@ func agyACPResponseID(raw json.RawMessage) string {
 }
 
 func (s *agyACPSession) writeACP(value any) error {
+	if s.shared != nil {
+		return s.shared.write(value)
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return json.NewEncoder(s.stdin).Encode(value)
@@ -418,6 +497,9 @@ func (s *agyACPSession) requestACP(method string, params any) (string, map[strin
 }
 
 func (s *agyACPSession) callACP(method string, params any) (json.RawMessage, error) {
+	if s.shared != nil {
+		return s.shared.call(s.ctx, method, params)
+	}
 	s.stateMu.Lock()
 	id, request := s.requestACP(method, params)
 	ch := make(chan agyACPReply, 1)
@@ -484,17 +566,30 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 		}
 		blocks = append(blocks, map[string]any{"type": "image", "mimeType": mime, "data": base64.StdEncoding.EncodeToString(img.Data)})
 	}
-	id, request := s.requestACP("session/prompt", map[string]any{"sessionId": s.CurrentSessionID(), "prompt": blocks})
+	promptParams := map[string]any{"sessionId": s.CurrentSessionID(), "prompt": blocks}
 	pending := &agyACPPrompt{}
 	if midTurn {
 		pending.handover = make(chan error, 1)
 	}
 	handover := pending.handover
-	s.prompts[id] = pending
-	if err := s.writeACP(request); err != nil {
-		delete(s.prompts, id)
-		s.stateMu.Unlock()
-		return err
+	var id string
+	if s.shared != nil {
+		var err error
+		id, err = s.shared.sendPrompt(s, promptParams)
+		if err != nil {
+			s.stateMu.Unlock()
+			return err
+		}
+		s.prompts[id] = pending
+	} else {
+		var request map[string]any
+		id, request = s.requestACP("session/prompt", promptParams)
+		s.prompts[id] = pending
+		if err := s.writeACP(request); err != nil {
+			delete(s.prompts, id)
+			s.stateMu.Unlock()
+			return err
+		}
 	}
 	if !midTurn {
 		s.turnSequence++
@@ -550,12 +645,12 @@ func (s *agyACPSession) setACPTurnDeadline(deadline time.Time, allowExtend bool)
 	sequence := s.turnSequence
 	s.turnTimer = time.AfterFunc(time.Until(deadline), func() {
 		s.stateMu.Lock()
-		defer s.stateMu.Unlock()
 		if sequence != s.turnSequence || s.turnDeadline != deadline || len(s.prompts) == 0 || s.ctx.Err() != nil {
+			s.stateMu.Unlock()
 			return
 		}
 		err := errors.New("antigravity ACP prompt timed out before a terminal response")
-		// Fence the process: late responses or updates must not contaminate
+		// Fence this session: late responses or updates must not contaminate
 		// the next turn. Flush buffered text and counters before stopping it.
 		s.alive.Store(false)
 		for _, pending := range s.prompts {
@@ -567,7 +662,16 @@ func (s *agyACPSession) setACPTurnDeadline(deadline time.Time, allowExtend bool)
 		s.turnError = err
 		s.usageIncomplete = true
 		s.finishACPTurn()
+		shared := s.shared
+		shouldDetach := shared != nil && !s.sharedDetached
+		s.sharedDetached = true
+		s.sharedBorrowActive = false
+		sid := s.CurrentSessionID()
 		s.cancel()
+		s.stateMu.Unlock()
+		if shouldDetach {
+			shared.detachSession(s, sid, true)
+		}
 	})
 }
 
@@ -644,6 +748,66 @@ func (s *agyACPSession) readACP(cmd *exec.Cmd, stdout io.ReadCloser) {
 	s.stateMu.Unlock()
 }
 
+func (s *agyACPSession) handleSharedUpdate(params json.RawMessage) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.ctx.Err() != nil || !s.ready {
+		return
+	}
+	s.refreshACPIdleTimeout()
+	s.updateACP(params)
+}
+
+func (s *agyACPSession) handleSharedPermission(id json.RawMessage, params json.RawMessage) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.ctx.Err() != nil {
+		_ = s.writeACP(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}})
+		return
+	}
+	s.refreshACPIdleTimeout()
+	s.permissionACP(id, params)
+}
+
+func (s *agyACPSession) handleSharedElicitation(id json.RawMessage, params json.RawMessage) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.ctx.Err() != nil {
+		_ = s.writeACP(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"action": "decline"}})
+		return
+	}
+	s.refreshACPIdleTimeout()
+	s.elicitationACP(id, params)
+}
+
+func (s *agyACPSession) handleSharedPromptReply(id string, result json.RawMessage, rpcErr error) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.ctx.Err() != nil {
+		return
+	}
+	s.completePromptLocked(id, result, rpcErr)
+}
+
+func (s *agyACPSession) handleSharedProcessExit(err error) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.alive.Store(false)
+	s.sharedDetached = true
+	s.sharedBorrowActive = false
+	for _, pending := range s.prompts {
+		if pending.handover != nil {
+			pending.handover <- err
+		}
+	}
+	if len(s.prompts) > 0 && s.ctx.Err() == nil {
+		s.turnError = fmt.Errorf("antigravity ACP stream closed before turn completion: %w", err)
+		s.usageIncomplete = true
+		clear(s.prompts)
+		s.finishACPTurn()
+	}
+}
+
 func (s *agyACPSession) dispatchACP(line []byte) {
 	var message struct {
 		ID     json.RawMessage `json:"id"`
@@ -691,6 +855,10 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 		ch <- agyACPReply{result: message.Result, err: rpcErr}
 		return
 	}
+	s.completePromptLocked(id, message.Result, rpcErr)
+}
+
+func (s *agyACPSession) completePromptLocked(id string, result json.RawMessage, rpcErr error) {
 	pending, ok := s.prompts[id]
 	if !ok {
 		return
@@ -706,7 +874,7 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 			Thought    int `json:"thoughtTokens"`
 		} `json:"usage"`
 	}
-	if err := json.Unmarshal(message.Result, &response); rpcErr == nil && (err != nil || response.StopReason == "") {
+	if err := json.Unmarshal(result, &response); rpcErr == nil && (err != nil || response.StopReason == "") {
 		rpcErr = fmt.Errorf("antigravity ACP prompt returned no valid stopReason")
 	}
 	if pending.handover != nil {
@@ -1404,8 +1572,28 @@ func (s *agyACPSession) Close() error {
 	if s.turnTimer != nil {
 		s.turnTimer.Stop()
 	}
+	shared := s.shared
+	shouldDetach := shared != nil && !s.sharedDetached
+	s.sharedDetached = true
+	borrowOnly := s.sharedBorrowActive
+	s.sharedBorrowActive = false
+	hadActivePrompts := len(s.prompts) > 0
+	clear(s.prompts)
 	cmd := s.cmd
 	s.stateMu.Unlock()
+
+	s.stopSharedInbox()
+	if shouldDetach {
+		if borrowOnly {
+			shared.releaseBorrow()
+		} else {
+			shared.detachSession(s, s.CurrentSessionID(), hadActivePrompts)
+		}
+		return s.antigravitySession.Close()
+	}
+	if shared != nil {
+		return s.antigravitySession.Close()
+	}
 	if s.stdin != nil {
 		_ = s.stdin.Close()
 	}

@@ -17,7 +17,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/chenhg5/cc-connect/agent/acp"
 	"github.com/chenhg5/cc-connect/core"
 )
 
@@ -53,8 +52,9 @@ type Agent struct {
 	acpSupportMu      sync.Mutex
 	acpSupportChecked bool
 	acpSupportOK      bool
-	acpAdminMu        sync.Mutex
-	acpAdminAgent     *acp.Agent
+	acpPool           *agyACPProcessPool
+	sessionTitlesMu   sync.RWMutex
+	sessionTitles     map[string]string
 	bgCtx             context.Context
 	bgCancel          context.CancelFunc
 	modelsMu          sync.Mutex
@@ -151,11 +151,6 @@ func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	a.workDir = dir
 	a.mu.Unlock()
-	a.acpAdminMu.Lock()
-	if a.acpAdminAgent != nil {
-		a.acpAdminAgent.SetWorkDir(dir)
-	}
-	a.acpAdminMu.Unlock()
 	slog.Info("antigravity: work_dir changed", "work_dir", dir)
 }
 
@@ -372,8 +367,9 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	promptPrefix := a.promptPrefix
 	lang := core.NormalizeLanguageString(a.language)
 	appendPrompt := a.appendPrompt
-	extraEnv := append([]string(nil), a.configEnv...)
-	extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	keyEnv := append([]string(nil), a.configEnv...)
+	keyEnv = append(keyEnv, a.providerEnvLocked()...)
+	extraEnv := append([]string(nil), keyEnv...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
 		if m := a.providers[a.activeIdx].Model; m != "" {
@@ -388,8 +384,9 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 			a.thoughtLevels = append([]string(nil), levels...)
 			a.mu.Unlock()
 		}
-		sysPrompt := buildAntigravitySystemPrompt(lang, promptPrefix, appendPrompt)
-		sess, err := newAgyACPSessionWithOptions(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, allowedTools, promptPrefix, sysPrompt, onCaps)
+		ccProject, ccSessionKey := extractSessionEnvValues(extraEnv)
+		sysPrompt := buildAntigravitySystemPromptWithSession(lang, promptPrefix, appendPrompt, ccProject, ccSessionKey)
+		sess, err := newAgyACPSessionWithPool(ctx, a.processPool(), cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, keyEnv, true, timeout, 0, allowedTools, promptPrefix, sysPrompt, onCaps)
 		if err != nil {
 			return nil, err
 		}
@@ -401,10 +398,8 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 
 func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
 	if a.checkSupportsACP(ctx) {
-		if admin := a.acpAdmin(); admin != nil {
-			if sessions, err := admin.ListSessions(ctx); err == nil && len(sessions) > 0 {
-				return sessions, nil
-			}
+		if sessions, err := a.listSessionsSharedACP(ctx); err == nil && len(sessions) > 0 {
+			return sessions, nil
 		}
 	}
 	if cliDir, err := agyCLIDir(); err == nil {

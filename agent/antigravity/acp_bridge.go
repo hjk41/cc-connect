@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"path/filepath"
 	"sort"
 	"strings"
 
-	"github.com/chenhg5/cc-connect/agent/acp"
 	"github.com/chenhg5/cc-connect/core"
 )
 
@@ -272,49 +270,76 @@ func (a *Agent) ValidateMode(mode string) error {
 	}
 }
 
-// -- ACP Admin delegation (session/list, session/load history, title, validation) --
+// -- Shared ACP Admin operations (session/list, session/load history, title, validation) --
 
-func (a *Agent) acpAdmin() *acp.Agent {
-	a.acpAdminMu.Lock()
-	defer a.acpAdminMu.Unlock()
-	if a.acpAdminAgent != nil {
-		return a.acpAdminAgent
+func (a *Agent) processPool() *agyACPProcessPool {
+	a.mu.RLock()
+	pool := a.acpPool
+	a.mu.RUnlock()
+	if pool != nil {
+		return pool
 	}
+	return defaultAgyACPPool
+}
+
+func (a *Agent) acpProcessSpec() (agyACPProcessSpec, bool) {
 	a.mu.RLock()
 	cmd := a.cmd
 	extraArgs := append([]string(nil), a.cliExtraArgs...)
+	mode := a.mode
 	workDir := a.workDir
+	keyEnv := append([]string(nil), a.configEnv...)
+	keyEnv = append(keyEnv, a.providerEnvLocked()...)
+	extraEnv := append([]string(nil), keyEnv...)
+	extraEnv = append(extraEnv, a.sessionEnv...)
 	a.mu.RUnlock()
 	if strings.TrimSpace(cmd) == "" {
-		return nil
+		return agyACPProcessSpec{}, false
 	}
-	opts := map[string]any{
-		"cmd":      cmd,
-		"args":     []string{"acp"},
-		"work_dir": workDir,
+	return agyACPProcessSpec{
+		command:   cmd,
+		extraArgs: extraArgs,
+		mode:      mode,
+		workDir:   workDir,
+		env:       extraEnv,
+		keyEnv:    keyEnv,
+		hasKeyEnv: true,
+	}, true
+}
+
+func (a *Agent) cacheSessionTitles(titles map[string]string) {
+	if len(titles) == 0 {
+		return
 	}
-	if len(extraArgs) > 0 {
-		opts["cmd"] = append([]string{cmd}, extraArgs...)
+	a.sessionTitlesMu.Lock()
+	if a.sessionTitles == nil {
+		a.sessionTitles = make(map[string]string, len(titles))
 	}
-	raw, err := acp.New(opts)
-	if err != nil {
-		slog.Debug("antigravity: init acp admin helper failed", "error", err)
-		return nil
+	for id, title := range titles {
+		if title != "" {
+			a.sessionTitles[id] = title
+		}
 	}
-	base, ok := raw.(*acp.Agent)
+	a.sessionTitlesMu.Unlock()
+}
+
+func (a *Agent) listSessionsSharedACP(ctx context.Context) ([]core.AgentSessionInfo, error) {
+	spec, ok := a.acpProcessSpec()
 	if !ok {
-		return nil
+		return nil, core.ErrNotSupported
 	}
-	base.SpawnEnv = func() []string {
-		a.mu.RLock()
-		defer a.mu.RUnlock()
-		env := append([]string(nil), a.configEnv...)
-		env = append(env, a.providerEnvLocked()...)
-		env = append(env, a.sessionEnv...)
-		return env
+	proc, err := a.processPool().acquireForAdmin(ctx, spec)
+	if err != nil {
+		return nil, err
 	}
-	a.acpAdminAgent = base
-	return base
+	defer proc.releaseBorrow()
+
+	sessions, titles, err := proc.listSessions(ctx, spec.workDir)
+	if err != nil {
+		return nil, err
+	}
+	a.cacheSessionTitles(titles)
+	return sessions, nil
 }
 
 func (a *Agent) checkSupportsACP(ctx context.Context) bool {
@@ -354,11 +379,20 @@ func (a *Agent) GetSessionHistory(ctx context.Context, sessionID string, limit i
 	if !a.checkSupportsACP(ctx) {
 		return nil, core.ErrNotSupported
 	}
-	admin := a.acpAdmin()
-	if admin == nil {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, fmt.Errorf("antigravity: session id is required")
+	}
+	spec, ok := a.acpProcessSpec()
+	if !ok {
 		return nil, core.ErrNotSupported
 	}
-	return admin.GetSessionHistory(ctx, sessionID, limit)
+	proc, err := a.processPool().acquireForAdmin(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	defer proc.releaseBorrow()
+	return proc.getSessionHistory(ctx, sessionID, spec.workDir, limit)
 }
 
 func (a *Agent) ValidateSessionID(ctx context.Context, sessionID string) bool {
@@ -367,8 +401,12 @@ func (a *Agent) ValidateSessionID(ctx context.Context, sessionID string) bool {
 		return false
 	}
 	if a.checkSupportsACP(ctx) {
-		if admin := a.acpAdmin(); admin != nil && admin.ValidateSessionID(ctx, sessionID) {
-			return true
+		if sessions, err := a.listSessionsSharedACP(ctx); err == nil {
+			for _, s := range sessions {
+				if s.ID == sessionID {
+					return true
+				}
+			}
 		}
 	}
 	if cliDir, err := agyCLIDir(); err == nil {
@@ -394,15 +432,10 @@ func (a *Agent) ValidateSessionID(ctx context.Context, sessionID string) bool {
 }
 
 func (a *Agent) GetSessionTitle(sessionID string) string {
-	a.acpAdminMu.Lock()
-	admin := a.acpAdminAgent
-	a.acpAdminMu.Unlock()
-	if admin != nil {
-		if title := admin.GetSessionTitle(sessionID); title != "" {
-			return title
-		}
-	}
-	return ""
+	a.sessionTitlesMu.RLock()
+	title := a.sessionTitles[sessionID]
+	a.sessionTitlesMu.RUnlock()
+	return title
 }
 
 // -- Elicitation (AskUserQuestion) bridge for agyACPSession --
