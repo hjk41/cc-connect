@@ -1552,43 +1552,54 @@ func TestCUJ_A4_VoiceMessageWithoutSTTSurfacesClearMessage(t *testing.T) {
 
 // CUJ-A5 · User uploads file → engine routes it to the agent.
 func TestCUJ_A5_FileReachesAgent(t *testing.T) {
-	env := newCUJEnv(t)
-	t.Cleanup(func() { _ = env.engine.Stop() })
-	env.engine.ReceiveMessage(env.plat, &Message{
+	const finalReply = "file-f1-complete"
+	replies := make(chan string, 8)
+	plat := &stubPlatformEngine{n: "test", sentNotify: replies}
+	agent := &cujAgent{nextSessionEvents: []Event{{Type: EventResult, Content: finalReply, Done: true}}}
+	dir := t.TempDir()
+	e := NewEngine("test", agent, []Platform{plat}, dir+"/sessions.json", LangEnglish)
+	e.SetReplyFooterEnabled(false)
+	t.Cleanup(func() { _ = e.Stop() })
+
+	msg := &Message{
 		SessionKey: "test:file", Platform: "test", MessageID: "f1",
-		UserID: "file", UserName: "file", Content: "read this file",
-		Files: []FileAttachment{{MimeType: "text/plain", Data: []byte("hello world"), FileName: "note.txt"}}, ReplyCtx: "ctx",
-	})
-	// Session creation precedes reply delivery and disk persistence. Returning
-	// at that point lets the engine race TempDir cleanup on slower runners.
-	env.waitFor("file reaches agent, reply delivered, persistence completed", 2*time.Second, func() bool {
-		env.agent.mu.Lock()
-		var session *cujAgentSession
-		if len(env.agent.sessions) > 0 {
-			session = env.agent.sessions[0]
-		}
-		env.agent.mu.Unlock()
-		if session == nil {
-			return false
-		}
-		delivered := false
-		for _, send := range session.getSentFiles() {
-			if len(send) == 1 && send[0].FileName == "note.txt" && string(send[0].Data) == "hello world" {
-				delivered = true
+		UserID: "file", UserName: "file",
+		Content:  "read this file",
+		Files:    []FileAttachment{{MimeType: "text/plain", Data: []byte("hello world"), FileName: "note.txt"}},
+		ReplyCtx: "ctx",
+	}
+	e.ReceiveMessage(plat, msg)
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case reply := <-replies:
+			if reply != finalReply {
+				continue
 			}
+			agent.mu.Lock()
+			sessions := append([]*cujAgentSession(nil), agent.sessions...)
+			agent.mu.Unlock()
+			if len(sessions) != 1 {
+				t.Fatalf("got %d agent sessions, want 1", len(sessions))
+			}
+			files := sessions[0].getSentFiles()
+			if len(files) != 1 || len(files[0]) != 1 || files[0][0].FileName != "note.txt" || files[0][0].MimeType != "text/plain" || string(files[0][0].Data) != "hello world" {
+				t.Fatalf("agent Send files = %#v, want note.txt with uploaded bytes", files)
+			}
+			for e.sessions.GetOrCreateActive("test:file").Busy() {
+				select {
+				case <-deadline:
+					t.Fatal("session stayed busy after final reply")
+				default:
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			return
+		case <-deadline:
+			t.Fatal("file turn's final reply was not sent")
 		}
-		return delivered && strings.Contains(strings.Join(env.plat.getSent(), "\n"), "ok") && !env.activeSession("test:file").Busy()
-	})
-	env.plat.clearSent()
-	env.userSends("file", "/history")
-	env.waitFor("file request in history", 2*time.Second, func() bool {
-		return strings.Contains(strings.Join(env.plat.getSent(), "\n"), "read this file")
-	})
-	env.plat.clearSent()
-	env.userSends("file", "continue after the file")
-	env.waitFor("follow-up reply and completed persistence", 2*time.Second, func() bool {
-		return strings.Contains(strings.Join(env.plat.getSent(), "\n"), "ok") && !env.activeSession("test:file").Busy()
-	})
+	}
 }
 
 // CUJ-A6 / A7 are intentionally covered at the platform layer

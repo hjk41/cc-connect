@@ -63,6 +63,7 @@ type Agent struct {
 	// requestUserInputTimeout is the app_server AskUserQuestion wait
 	// (request_user_input_timeout_mins); always > 0 after New.
 	requestUserInputTimeout time.Duration
+	workspaceDependencies   workspaceDependenciesConfig
 }
 
 // New validates the Codex adapter options and resolves its CLI.
@@ -89,6 +90,12 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 	mode = spec.Key
 	appServerURL = normalizeAppServerURL(appServerURL)
+
+	workspaceDependencies, _ := opts["workspace_dependencies"].(bool)
+	workspaceRuntime, _ := opts["workspace_dependencies_runtime"].(string)
+	if workspaceDependencies && (backend != "app_server" || appServerListenURL(appServerURL) != "") {
+		return nil, fmt.Errorf("codex: workspace_dependencies requires backend=app_server with local stdio")
+	}
 
 	var permissionProfile string
 	if raw, exists := opts["permission_profile"]; exists {
@@ -165,6 +172,10 @@ func New(opts map[string]any) (core.Agent, error) {
 		configEnv:               configEnv,
 		ignoreSessionPrefixes:   parseSessionFilterPrefixes(opts["session_filter"]),
 		activeIdx:               -1,
+		workspaceDependencies: workspaceDependenciesConfig{
+			Enabled:     workspaceDependencies,
+			RuntimeRoot: strings.TrimSpace(workspaceRuntime),
+		},
 	}, nil
 }
 
@@ -294,10 +305,15 @@ func (a *Agent) SetReasoningEffort(effort string) {
 func (a *Agent) GetReasoningEffort() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.reasoningEffort
+	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
 }
 
 func (a *Agent) AvailableReasoningEfforts() []string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if levels := core.MiniMaxM4ReasoningEfforts(a.providers, a.activeIdx, a.model); levels != nil {
+		return levels
+	}
 	return []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
 }
 
@@ -325,7 +341,7 @@ func (a *Agent) availableModels(ctx context.Context) ([]core.ModelOption, bool) 
 	env := append([]string(nil), a.configEnv...)
 	env = append(env, a.providerEnvLocked()...)
 	env = append(env, a.sessionEnv...)
-	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx)
+	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx, core.MiniMaxM4)
 	a.mu.RUnlock()
 	if len(minimaxModels) > 0 {
 		return minimaxModels, true
@@ -609,7 +625,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	allowedTools := append([]string(nil), a.allowedTools...)
 	mode := a.mode
 	model := a.model
-	reasoningEffort := a.reasoningEffort
+	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
 	backend := a.backend
 	appServerURL := a.appServerURL
 	permissionProfile := a.permissionProfile
@@ -618,6 +634,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	appendPrompt := a.appendPrompt
 	developerPrompt := a.developerPrompt
 	requestUserInputTimeout := a.requestUserInputTimeout
+	workspaceDependencies := a.workspaceDependencies
 	cliBin := a.cmd
 	cliExtraArgs := a.cliExtraArgs
 	workDir := a.workDir
@@ -652,7 +669,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 
 	if backend == "app_server" {
-		return newAppServerSession(ctx, cliBin, cliExtraArgs, appServerURL, workDir, model, reasoningEffort, mode, sessionID, baseURL, provName, extraEnv, codexHome, systemPrompt, appendPrompt, developerPrompt, allowedTools, permissionProfile, requestUserInputTimeout)
+		return newAppServerSession(ctx, cliBin, cliExtraArgs, appServerURL, workDir, model, reasoningEffort, mode, sessionID, baseURL, provName, extraEnv, codexHome, systemPrompt, appendPrompt, developerPrompt, allowedTools, permissionProfile, requestUserInputTimeout, workspaceDependencies)
 	}
 	if codexHome != "" {
 		extraEnv = append(extraEnv, "CODEX_HOME="+codexHome)
@@ -759,6 +776,12 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	opts["allowed_tools"] = append([]string(nil), a.allowedTools...)
 	if a.requestUserInputTimeout > 0 && a.requestUserInputTimeout != defaultRequestUserInputTimeout {
 		opts["request_user_input_timeout_mins"] = int64(a.requestUserInputTimeout / time.Minute)
+	}
+	if a.workspaceDependencies.Enabled {
+		opts["workspace_dependencies"] = true
+	}
+	if a.workspaceDependencies.RuntimeRoot != "" {
+		opts["workspace_dependencies_runtime"] = a.workspaceDependencies.RuntimeRoot
 	}
 	return opts
 }
