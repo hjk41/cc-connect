@@ -220,6 +220,7 @@ var topLevelCommandHandlers = map[string]func([]string){
 	"timer":     runTimer,
 	"at":        runTimer,
 	"relay":     runRelay,
+	"session":   runSession,
 	"sessions":  runSessions,
 	"agent-sid": runAgentSID,
 	"daemon":    runDaemon,

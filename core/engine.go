@@ -12240,6 +12240,99 @@ func (e *Engine) stopInteractiveSessionSilently(sessionKey string) bool {
 	return e.stopInteractiveSessionWithOptions(sessionKey, false)
 }
 
+// resolveLiveInteractiveKeyLocked resolves a caller-supplied sessionKey (or
+// empty when exactly one live interactive state exists) to the concrete key
+// stored in e.interactiveStates, including multi-workspace prefixed keys.
+// Caller must hold e.interactiveMu.
+func (e *Engine) resolveLiveInteractiveKeyLocked(sessionKey string) (string, *interactiveState) {
+	sessionKey = strings.TrimSpace(sessionKey)
+	if sessionKey == "" {
+		if len(e.interactiveStates) == 1 {
+			for k, st := range e.interactiveStates {
+				if st != nil {
+					return k, st
+				}
+			}
+		}
+		return "", nil
+	}
+	if st := e.interactiveStates[sessionKey]; st != nil {
+		return sessionKey, st
+	}
+	if iKey := e.interactiveKeyForSessionKeyLocked(sessionKey); iKey != "" {
+		if st := e.interactiveStates[iKey]; st != nil {
+			return iKey, st
+		}
+	}
+	if found := findInteractiveKeyInStatesLocked(e.interactiveStates, sessionKey); found != "" {
+		if st := e.interactiveStates[found]; st != nil {
+			return found, st
+		}
+	}
+	return "", nil
+}
+
+// CancelSessionTurn cancels only the in-flight turn for the target session
+// without terminating sibling sessions or shared backend processes.
+func (e *Engine) CancelSessionTurn(sessionKey string) (string, bool, error) {
+	e.interactiveMu.Lock()
+	resolvedKey, state := e.resolveLiveInteractiveKeyLocked(sessionKey)
+	if state == nil {
+		if strings.TrimSpace(sessionKey) == "" && len(e.interactiveStates) > 1 {
+			e.interactiveMu.Unlock()
+			return "", false, fmt.Errorf("session_key is required (%d active sessions)", len(e.interactiveStates))
+		}
+		e.interactiveMu.Unlock()
+		return "", false, nil
+	}
+	e.interactiveMu.Unlock()
+
+	cancelled := e.stopInteractiveSessionWithOptions(resolvedKey, true)
+	return resolvedKey, cancelled, nil
+}
+
+// SteerSession injects supplemental user instructions into a live turn for the
+// target session via UserInputSteerer without cancelling the turn or affecting
+// any sibling sessions. Returns steered=false, err=nil when the target session
+// has no active turn (idle).
+func (e *Engine) SteerSession(sessionKey, message string) (string, bool, error) {
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		return "", false, fmt.Errorf("message is required")
+	}
+
+	e.interactiveMu.Lock()
+	resolvedKey, state := e.resolveLiveInteractiveKeyLocked(sessionKey)
+	if state == nil {
+		if strings.TrimSpace(sessionKey) == "" && len(e.interactiveStates) > 1 {
+			e.interactiveMu.Unlock()
+			return "", false, fmt.Errorf("session_key is required (%d active sessions)", len(e.interactiveStates))
+		}
+		e.interactiveMu.Unlock()
+		return "", false, nil
+	}
+	state.mu.Lock()
+	agentSession := state.agentSession
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+
+	if agentSession == nil || !agentSession.Alive() {
+		return resolvedKey, false, nil
+	}
+	steerer, ok := agentSession.(UserInputSteerer)
+	if !ok {
+		return resolvedKey, false, ErrNotSupported
+	}
+	steered, err := steerer.SteerUserInput(msg)
+	if err != nil {
+		return resolvedKey, false, err
+	}
+	if steered {
+		slog.Info("session steered via API", "session_key", resolvedKey, "content_len", len(msg))
+	}
+	return resolvedKey, steered, nil
+}
+
 func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueued bool) bool {
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]

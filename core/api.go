@@ -91,6 +91,8 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 	}
 	s.mux.HandleFunc("/send", s.handleSend)
 	s.mux.HandleFunc("/sessions", s.handleSessions)
+	s.mux.HandleFunc("/session/cancel", s.handleSessionCancel)
+	s.mux.HandleFunc("/session/steer", s.handleSessionSteer)
 	s.mux.HandleFunc("/cron/add", s.handleCronAdd)
 	s.mux.HandleFunc("/cron/list", s.handleCronList)
 	s.mux.HandleFunc("/cron/info", s.handleCronInfo)
@@ -309,6 +311,118 @@ func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	apiJSON(w, http.StatusOK, result)
+}
+
+// SessionCancelRequest is the JSON body for POST /session/cancel.
+type SessionCancelRequest struct {
+	Project    string `json:"project"`
+	SessionKey string `json:"session_key"`
+}
+
+// SessionSteerRequest is the JSON body for POST /session/steer.
+type SessionSteerRequest struct {
+	Project    string `json:"project"`
+	SessionKey string `json:"session_key"`
+	Message    string `json:"message"`
+}
+
+func (s *APIServer) resolveEngine(project string) (string, *Engine, int, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if project != "" {
+		if engine, ok := s.engines[project]; ok {
+			return project, engine, 0, ""
+		}
+		return "", nil, http.StatusNotFound, fmt.Sprintf("project %q not found", project)
+	}
+	if len(s.engines) == 1 {
+		for name, engine := range s.engines {
+			return name, engine, 0, ""
+		}
+	}
+	return "", nil, http.StatusBadRequest, "project is required (multiple projects configured)"
+}
+
+func (s *APIServer) handleSessionCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req SessionCancelRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	project, engine, errStatus, errMsg := s.resolveEngine(strings.TrimSpace(req.Project))
+	if errStatus != 0 {
+		http.Error(w, errMsg, errStatus)
+		return
+	}
+	resolvedKey, cancelled, err := engine.CancelSessionTurn(req.SessionKey)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	status := "idle"
+	if cancelled {
+		status = "cancelled"
+	}
+	if resolvedKey == "" {
+		resolvedKey = strings.TrimSpace(req.SessionKey)
+	}
+	apiJSON(w, http.StatusOK, map[string]any{
+		"status":      status,
+		"cancelled":   cancelled,
+		"project":     project,
+		"session_key": resolvedKey,
+	})
+}
+
+func (s *APIServer) handleSessionSteer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req SessionSteerRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" {
+		http.Error(w, "message is required", http.StatusBadRequest)
+		return
+	}
+	project, engine, errStatus, errMsg := s.resolveEngine(strings.TrimSpace(req.Project))
+	if errStatus != 0 {
+		http.Error(w, errMsg, errStatus)
+		return
+	}
+	resolvedKey, steered, err := engine.SteerSession(req.SessionKey, req.Message)
+	if err != nil {
+		if errors.Is(err, ErrNotSupported) {
+			http.Error(w, "session does not support mid-turn steering", http.StatusNotImplemented)
+			return
+		}
+		if strings.Contains(err.Error(), "session_key is required") {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	status := "idle"
+	if steered {
+		status = "steered"
+	}
+	if resolvedKey == "" {
+		resolvedKey = strings.TrimSpace(req.SessionKey)
+	}
+	apiJSON(w, http.StatusOK, map[string]any{
+		"status":      status,
+		"steered":     steered,
+		"project":     project,
+		"session_key": resolvedKey,
+	})
 }
 
 // ── Cron API ───────────────────────────────────────────────────
