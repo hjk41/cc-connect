@@ -42,34 +42,50 @@ func normalizeFeishuMarkdown(md string) string {
 	for i := range runs {
 		run := runs[i]
 		if open == nil {
-			open = &runs[i]
+			if canOpenStrongRun(md, run) {
+				open = &runs[i]
+			}
 			continue
 		}
 		if hasBlankLine(md[open.end:run.start]) {
 			// Strong emphasis cannot cross a blank line; drop the stale opener.
-			open = &runs[i]
+			if canOpenStrongRun(md, run) {
+				open = &runs[i]
+			} else {
+				open = nil
+			}
+			continue
+		}
+		if !canCloseStrongRun(md, run) {
+			// A run preceded by whitespace or start-of-text cannot close strong
+			// emphasis; if it can open a new span, replace the stale opener.
+			if canOpenStrongRun(md, run) {
+				open = &runs[i]
+			}
 			continue
 		}
 		openRun := *open
 		closeRun := run
 		open = nil
 
-		// Symmetric opener repair: a "**" immediately after a letter and
-		// immediately before punctuation is not left-flanking.
+		// Symmetric opener repair: a "**" immediately after a non-space,
+		// non-punctuation rune and immediately before CommonMark punctuation
+		// (Unicode P or S) is not left-flanking.
 		prev, prevOK := runeBefore(md, openRun.start)
 		next, nextOK := runeAt(md, openRun.end)
 		if prevOK && nextOK &&
-			!unicode.IsSpace(prev) && !unicode.IsPunct(prev) &&
-			unicode.IsPunct(next) {
+			!unicode.IsSpace(prev) && !isCommonMarkPunct(prev) &&
+			isCommonMarkPunct(next) {
 			insertions = append(insertions, insertion{pos: openRun.start})
 		}
 
-		// Demonstrated closer repair: punctuation before, letter/number after.
+		// Demonstrated closer repair: CommonMark punctuation (Unicode P or S)
+		// before, non-space non-punctuation rune after.
 		prev, prevOK = runeBefore(md, closeRun.start)
 		next, nextOK = runeAt(md, closeRun.end)
 		if prevOK && nextOK &&
-			unicode.IsPunct(prev) &&
-			!unicode.IsSpace(next) && !unicode.IsPunct(next) {
+			isCommonMarkPunct(prev) &&
+			!unicode.IsSpace(next) && !isCommonMarkPunct(next) {
 			insertions = append(insertions, insertion{pos: closeRun.end})
 		}
 	}
@@ -367,6 +383,22 @@ func runeBefore(s string, pos int) (rune, bool) {
 	}
 	r, _ := utf8.DecodeLastRuneInString(s[:pos])
 	return r, true
+}
+
+// isCommonMarkPunct matches CommonMark 0.30+ Unicode punctuation characters,
+// which include both general categories P (Punctuation) and S (Symbol).
+func isCommonMarkPunct(r rune) bool {
+	return unicode.IsPunct(r) || unicode.IsSymbol(r)
+}
+
+func canOpenStrongRun(md string, run mdRange) bool {
+	next, ok := runeAt(md, run.end)
+	return ok && !unicode.IsSpace(next)
+}
+
+func canCloseStrongRun(md string, run mdRange) bool {
+	prev, ok := runeBefore(md, run.start)
+	return ok && !unicode.IsSpace(prev)
 }
 
 // referenceDefinitionRanges protects CommonMark link reference definitions

@@ -132,7 +132,10 @@ func TestNormalizeFeishuMarkdown_Idempotent(t *testing.T) {
 	inputs := []string{
 		"**中文句子。**NLB",
 		"**“中文句子。”**下一步和**第二句！**继续",
+		"于是华为采用**“柜内高密电背板 + 跨柜全光互联 + 独立交换机柜”**（每 4 个计算柜就配 1 个专门负责交换的灵衢互联柜）",
 		"NLB**。中文。**",
+		"采用**`code`**方式",
+		"价格**¥100**元，增长**+20%**以上，温度**30°**以上",
 		"plain **bold** text",
 		"```\n**中文句子。**NLB\n```",
 	}
@@ -150,5 +153,129 @@ func TestNormalizeFeishuMarkdown_PreservesSurroundingText(t *testing.T) {
 	want := "前文 **中文句子。** NLB 后文"
 	if got := normalizeFeishuMarkdown(in); got != want {
 		t.Fatalf("normalizeFeishuMarkdown() = %q, want %q", got, want)
+	}
+}
+
+func TestNormalizeFeishuMarkdown_ReportedQuotedBoldBeforeParen(t *testing.T) {
+	const raw = "于是华为采用**“柜内高密电背板 + 跨柜全光互联 + 独立交换机柜”**（每 4 个计算柜就配 1 个专门负责交换的灵衢互联柜）"
+	if got := countStrongNodes(raw); got != 0 {
+		t.Fatalf("pre-fix goldmark strong nodes = %d, want 0", got)
+	}
+
+	const want = "于是华为采用 **“柜内高密电背板 + 跨柜全光互联 + 独立交换机柜”**（每 4 个计算柜就配 1 个专门负责交换的灵衢互联柜）"
+	got := normalizeFeishuMarkdown(raw)
+	if got != want {
+		t.Fatalf("normalizeFeishuMarkdown() = %q, want %q", got, want)
+	}
+	if n := countStrongNodes(got); n != 1 {
+		t.Fatalf("post-repair goldmark strong nodes = %d, want 1", n)
+	}
+}
+
+func TestNormalizeFeishuMarkdown_UnicodeSymbols(t *testing.T) {
+	tests := []struct {
+		name       string
+		in         string
+		want       string
+		wantStrong int
+	}{
+		{
+			name:       "inline code inside bold",
+			in:         "采用**`code`**方式",
+			want:       "采用 **`code`** 方式",
+			wantStrong: 1,
+		},
+		{
+			name:       "currency opener",
+			in:         "价格**¥100**元",
+			want:       "价格 **¥100**元",
+			wantStrong: 1,
+		},
+		{
+			name:       "plus opener and percent closer",
+			in:         "增长**+20%**以上",
+			want:       "增长 **+20%** 以上",
+			wantStrong: 1,
+		},
+		{
+			name:       "degree symbol closer",
+			in:         "温度**30°**以上",
+			want:       "温度**30°** 以上",
+			wantStrong: 1,
+		},
+		{
+			name:       "emoji opener",
+			in:         "重点**🔥核心**内容",
+			want:       "重点 **🔥核心**内容",
+			wantStrong: 1,
+		},
+		{
+			name:       "pipe adjacent already flanking",
+			in:         "|**“A”**|",
+			want:       "|**“A”**|",
+			wantStrong: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := normalizeFeishuMarkdown(tt.in)
+			if got != tt.want {
+				t.Fatalf("normalizeFeishuMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+			if n := countStrongNodes(got); n != tt.wantStrong {
+				t.Fatalf("goldmark strong nodes for %q = %d, want %d", got, n, tt.wantStrong)
+			}
+		})
+	}
+}
+
+func TestNormalizeFeishuMarkdown_StrayWhitespaceRunsDoNotDesync(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "stray spaced asterisks before span",
+			in:   "a ** b 采用**“标题”**后文",
+			want: "a ** b 采用 **“标题”** 后文",
+		},
+		{
+			name: "unclosed opener on prior line",
+			in:   "未闭合**开头\n**“标题”**后文",
+			want: "未闭合**开头\n**“标题”** 后文",
+		},
+		{
+			name: "spaced delimiters untouched",
+			in:   "** spaced **",
+			want: "** spaced **",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := normalizeFeishuMarkdown(tt.in); got != tt.want {
+				t.Fatalf("normalizeFeishuMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildCardJSON_NormalizesBoldBoundaries(t *testing.T) {
+	const raw = "于是华为采用**“柜内高密电背板 + 跨柜全光互联 + 独立交换机柜”**（每 4 个计算柜就配 1 个专门负责交换的灵衢互联柜）"
+	const want = "于是华为采用 **“柜内高密电背板 + 跨柜全光互联 + 独立交换机柜”**（每 4 个计算柜就配 1 个专门负责交换的灵衢互联柜）"
+
+	for _, tc := range []struct {
+		name string
+		card string
+	}{
+		{name: "buildCardJSON", card: buildCardJSON(raw)},
+		{name: "buildCardJSONWithStatusFooter", card: buildCardJSONWithStatusFooter(raw, "done")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contents := strings.Join(collectCardMarkdownContents(t, tc.card), "\n")
+			if !strings.Contains(contents, want) {
+				t.Fatalf("%s card markdown = %q, want to contain %q", tc.name, contents, want)
+			}
+		})
 	}
 }

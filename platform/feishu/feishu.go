@@ -8020,7 +8020,7 @@ func optimizeFeishuCardMarkdown(text string) string {
 }
 
 func prepareCardMarkdown(text string) string {
-	prepared := sanitizeMarkdownURLs(preprocessFeishuMarkdown(text))
+	prepared := sanitizeMarkdownURLs(preprocessFeishuMarkdown(normalizeFeishuMarkdown(text)))
 	prepared = stripInvalidFeishuCardImages(prepared)
 	return optimizeFeishuCardMarkdown(prepared)
 }
@@ -8029,9 +8029,7 @@ func sanitizeCardMarkdownSegmentsForCard(texts []string) []string {
 	out := make([]string, len(texts))
 	remainingBudget := feishuCardTableLimit
 	for i, text := range texts {
-		prepared := sanitizeMarkdownURLs(preprocessFeishuMarkdown(normalizeFeishuMarkdown(text)))
-		prepared = stripInvalidFeishuCardImages(prepared)
-		prepared = optimizeFeishuCardMarkdown(prepared)
+		prepared := prepareCardMarkdown(text)
 		prepared, remainingBudget = sanitizeCardMarkdownTables(prepared, remainingBudget)
 		out[i] = prepared
 	}
