@@ -24,7 +24,11 @@ import (
 // not attempt to reimplement all of CommonMark emphasis; only paired,
 // unescaped ** runs are considered.
 func normalizeFeishuMarkdown(md string) string {
-	if md == "" || !strings.Contains(md, "**") {
+	if md == "" {
+		return md
+	}
+	md = normalizeFeishuMath(md)
+	if !strings.Contains(md, "**") {
 		return md
 	}
 

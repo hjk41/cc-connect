@@ -4372,7 +4372,7 @@ func buildReplyContent(content string) (msgType string, body string) {
 	// and escaped characters.
 	hasMention := strings.Contains(content, `<at user_id=`) || strings.Contains(content, `<at id=`)
 	if !containsMarkdown(content) || hasMention {
-		b, _ := json.Marshal(map[string]string{"text": content})
+		b, _ := json.Marshal(map[string]string{"text": normalizeFeishuMath(content)})
 		return larkim.MsgTypeText, string(b)
 	}
 	// Card 2.0 lays out ordinary Markdown tables as rows or native table
