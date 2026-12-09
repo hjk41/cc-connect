@@ -131,6 +131,7 @@ type agyACPSession struct {
 	usageIncomplete       bool
 	contextPrompt         int64
 	reportedContextWindow int
+	turnContextUsed       int
 }
 
 func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
@@ -594,6 +595,7 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 	if !midTurn {
 		s.turnSequence++
 		s.turnSettling = false
+		s.turnContextUsed = 0
 		timeout := s.timeout
 		if timeout <= 0 {
 			timeout = agyACPDefaultTurnTimeout
@@ -897,8 +899,25 @@ func (s *agyACPSession) completePromptLocked(id string, result json.RawMessage, 
 		promptID, _ := strconv.ParseInt(id, 10, 64)
 		if promptID >= s.contextPrompt {
 			s.contextPrompt = promptID
+			usedTokens := u.Input + u.Cache + u.CacheWrite
+			if s.turnContextUsed > 0 {
+				// usage_update reports the authoritative current context window
+				// occupancy for the latest step, whereas session/prompt
+				// response.Usage sums input/cache tokens across all tool-call
+				// iterations in the turn.
+				usedTokens = s.turnContextUsed
+			}
 			s.usageMu.Lock()
-			s.lastUsage = &core.ContextUsage{UsedTokens: u.Input + u.Cache, TotalTokens: u.Input + u.Cache + u.Output, InputTokens: u.Input, CachedInputTokens: u.Cache, OutputTokens: u.Output, ReasoningOutputTokens: u.Thought, ContextWindow: s.acpContextWindow()}
+			s.lastUsage = &core.ContextUsage{
+				UsedTokens:               usedTokens,
+				TotalTokens:              u.Input + u.Cache + u.CacheWrite + u.Output,
+				InputTokens:              u.Input,
+				CachedInputTokens:        u.Cache,
+				CacheCreationInputTokens: u.CacheWrite,
+				OutputTokens:             u.Output,
+				ReasoningOutputTokens:    u.Thought,
+				ContextWindow:            s.acpContextWindow(),
+			}
 			s.usageMu.Unlock()
 		}
 	} else {
@@ -944,6 +963,7 @@ func (s *agyACPSession) finishACPTurn() {
 	s.usage.Apply(&event)
 	s.emitACP(event)
 	s.usage = agyACPTokenUsage{}
+	s.turnContextUsed = 0
 	s.turnError = nil
 	s.usageIncomplete = false
 	clear(s.permissions)
@@ -1034,6 +1054,9 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			s.reportedContextWindow = size
 		}
 		used, hasUsed := parseACPInt(u.Used)
+		if hasUsed && used > 0 && len(s.prompts) > 0 {
+			s.turnContextUsed = used
+		}
 		ctxWin := s.acpContextWindow()
 		s.usageMu.Lock()
 		if hasUsed && used > 0 {
