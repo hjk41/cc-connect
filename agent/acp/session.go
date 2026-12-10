@@ -1440,37 +1440,46 @@ func summarizeACPToolInput(kind string, raw json.RawMessage) string {
 	if len(m) == 0 {
 		return ""
 	}
+	cmd := firstStringField(m, "command", "CommandLine", "Command", "cmd", "script", "Script")
+	path := firstStringField(m, "file_path", "filePath", "FilePath", "path", "Path", "AbsolutePath", "absolute_path")
 	switch strings.ToLower(kind) {
 	case "bash", "shell", "terminal", "execute":
-		if summary, ok := commandWithDescription(m); ok {
-			return summary
+		if cmd != "" {
+			return withCommandDescription(m, cmd)
 		}
 	case "read", "write", "edit":
-		if fp, ok := m["file_path"].(string); ok {
-			return fp
-		}
-		if fp, ok := m["path"].(string); ok {
-			return fp
+		if path != "" {
+			return path
 		}
 	}
-	if summary, ok := commandWithDescription(m); ok {
-		return summary
+	// Fallback: try extracting command with description before formatting JSON.
+	if cmd != "" {
+		return withCommandDescription(m, cmd)
+	}
+	if path != "" {
+		return path
 	}
 	b, _ := json.MarshalIndent(m, "", "  ")
 	return string(b)
 }
 
-func commandWithDescription(m map[string]any) (string, bool) {
-	cmd, ok := m["command"].(string)
-	if !ok || strings.TrimSpace(cmd) == "" {
-		return "", false
+// firstStringField returns the first non-empty string value among keys.
+// ACP agents are free to shape rawInput, and some (for example Antigravity's
+// CLI) use PascalCase keys such as CommandLine and Path.
+func firstStringField(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+			return v
+		}
 	}
-	desc, _ := m["description"].(string)
-	desc = strings.TrimSpace(desc)
-	if desc == "" {
-		return cmd, true
+	return ""
+}
+
+func withCommandDescription(m map[string]any, cmd string) string {
+	if desc := strings.TrimSpace(firstStringField(m, "description", "Description")); desc != "" {
+		return cmd + "\n# " + desc
 	}
-	return cmd + "\n# " + desc, true
+	return cmd
 }
 
 // acpToolResultMark is the last tool output emitted for one tool call.

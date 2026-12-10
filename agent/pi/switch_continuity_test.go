@@ -103,7 +103,7 @@ done:
 	if err := json.Unmarshal(data, &args); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"--session-id": "resume-id"}
+	want := map[string]string{"--session": "resume-id"}
 	if reasoning {
 		want["--thinking"] = "high"
 	} else {
