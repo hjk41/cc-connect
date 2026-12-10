@@ -10,6 +10,10 @@ import (
 
 func TestCUJ_B10_AgentSwitchBootstrapsHistory(t *testing.T) {
 	env := newCUJEnv(t)
+	replies := make(chan string, 8)
+	env.plat.sentNotify = replies
+	// Cleanup runs before the TempDir cleanup registered by newCUJEnv.
+	t.Cleanup(func() { _ = env.engine.Stop() })
 	key := "test:alice"
 	session := env.engine.sessions.GetOrCreateActive(key)
 	session.AddHistory("user", "previous user context")
@@ -45,13 +49,31 @@ func TestCUJ_B10_AgentSwitchBootstrapsHistory(t *testing.T) {
 	if second := firstSession.getSentPrompts()[1]; strings.Contains(second, "prior conversation") {
 		t.Fatalf("history injected again into same native conversation: %q", second)
 	}
-	// The second turn's EventResult still runs AddHistory + sessions.Save on
-	// the message goroutine after Send returns. Wait until that save has hit
-	// disk, otherwise t.TempDir cleanup races the write and fails on Windows.
-	env.waitFor("second turn persisted", 2*time.Second, func() bool {
-		data, err := os.ReadFile(filepath.Join(env.tempDir, "sessions.json"))
-		return err == nil && strings.Count(string(data), `"content": "ok"`) >= 2
-	})
+	// Send records a prompt before its EventResult is processed. Wait for the
+	// second result to reach the platform AND hit sessions.json on disk, so no
+	// session-file write is left racing t.TempDir cleanup on Windows.
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-replies:
+			completed := 0
+			for _, entry := range session.GetHistory(0) {
+				if entry.Role == "assistant" && entry.Content == "ok" {
+					completed++
+				}
+			}
+			if completed >= 2 {
+				env.waitFor("second turn persisted", 2*time.Second, func() bool {
+					data, err := os.ReadFile(filepath.Join(env.tempDir, "sessions.json"))
+					return err == nil && strings.Count(string(data), `"content": "ok"`) >= 2
+				})
+				return
+			}
+		case <-deadline.C:
+			t.Fatalf("second switched turn did not finish (history: %#v)", session.GetHistory(0))
+		}
+	}
 }
 
 func TestHistoryBootstrapOptionsAndPersistence(t *testing.T) {

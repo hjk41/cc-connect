@@ -37,28 +37,31 @@ func init() {
 //   - "full-auto": --sandbox workspace-write + approval_policy=never
 //   - "yolo":      --dangerously-bypass-approvals-and-sandbox
 type Agent struct {
-	allowedTools          []string
-	workDir               string
-	modelPinned           bool // SetModel overrides the active provider default
-	model                 string
-	reasoningEffort       string
-	mode                  string // canonical permission mode key
-	backend               string // "exec" | "app_server"
-	appServerURL          string
-	permissionProfile     string
-	codexHome             string
-	systemPrompt          string
-	appendPrompt          string
-	language              string
-	developerPrompt       string
-	cmd                   string   // explicit CLI command; empty enables discovery
-	cliExtraArgs          []string // extra args parsed from cmd after the binary
-	providers             []core.ProviderConfig
-	activeIdx             int      // -1 = no provider set
-	configEnv             []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
-	sessionEnv            []string
-	ignoreSessionPrefixes []string
-	mu                    sync.RWMutex
+	allowedTools           []string
+	workDir                string
+	modelPinned            bool // SetModel overrides the active provider default
+	model                  string
+	reasoningEffort        string
+	mode                   string // canonical permission mode key
+	backend                string // "exec" | "app_server"
+	appServerURL           string
+	permissionProfile      string
+	codexHome              string
+	systemPrompt           string
+	goalAutoContinue       bool
+	goalContinuationPrompt string
+	goalContinuationLimit  int
+	appendPrompt           string
+	language               string
+	developerPrompt        string
+	cmd                    string   // explicit CLI command; empty enables discovery
+	cliExtraArgs           []string // extra args parsed from cmd after the binary
+	providers              []core.ProviderConfig
+	activeIdx              int      // -1 = no provider set
+	configEnv              []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
+	sessionEnv             []string
+	ignoreSessionPrefixes  []string
+	mu                     sync.RWMutex
 
 	// requestUserInputTimeout is the app_server AskUserQuestion wait
 	// (request_user_input_timeout_mins); always > 0 after New.
@@ -83,6 +86,16 @@ func New(opts map[string]any) (core.Agent, error) {
 	language, _ := opts["language"].(string)
 	language = strings.TrimSpace(language)
 	lang := core.NormalizeLanguageString(language)
+	goalAutoContinue, _ := opts["goal_auto_continue"].(bool)
+	goalContinuationPrompt, _ := opts["goal_continuation_prompt"].(string)
+	// Zero means unlimited; a positive value enables an explicit safety cap.
+	goalContinuationLimit, err := parseGoalContinuationLimit(opts["goal_max_continuations"])
+	if err != nil {
+		return nil, err
+	}
+	if goalAutoContinue && goalContinuationLimit == 0 {
+		slog.Warn("codex goal: unlimited automatic continuation enabled; set goal_max_continuations to a positive value to cap turns")
+	}
 	backend = normalizeBackend(backend)
 	spec, err := resolveCodexBackendMode(mode, backend)
 	if err != nil {
@@ -154,6 +167,9 @@ func New(opts map[string]any) (core.Agent, error) {
 
 	return &Agent{
 		allowedTools:            toolallowlist.Parse(opts["allowed_tools"]),
+		goalAutoContinue:        goalAutoContinue,
+		goalContinuationPrompt:  strings.TrimSpace(goalContinuationPrompt),
+		goalContinuationLimit:   goalContinuationLimit,
 		workDir:                 workDir,
 		model:                   model,
 		reasoningEffort:         normalizeReasoningEffort(reasoningEffort),
@@ -207,6 +223,31 @@ func parseRequestUserInputTimeoutMins(raw any) time.Duration {
 		return defaultRequestUserInputTimeout
 	}
 	return time.Duration(mins) * time.Minute
+}
+
+func parseGoalContinuationLimit(value any) (int, error) {
+	var n int
+	switch v := value.(type) {
+	case nil:
+		return 0, nil
+	case int:
+		n = v
+	case int64:
+		n = int(v)
+	case uint64:
+		n = int(v)
+	case float64:
+		n = int(v)
+		if float64(n) != v {
+			return 0, fmt.Errorf("codex: goal_max_continuations must be a non-negative integer")
+		}
+	default:
+		return 0, fmt.Errorf("codex: goal_max_continuations must be a non-negative integer")
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("codex: goal_max_continuations must be a non-negative integer")
+	}
+	return n, nil
 }
 
 func normalizeBackend(raw string) string {
@@ -633,6 +674,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	systemPrompt := a.systemPrompt
 	appendPrompt := a.appendPrompt
 	developerPrompt := a.developerPrompt
+	goalAutoContinue, goalPrompt, goalLimit := a.goalAutoContinue, a.goalContinuationPrompt, a.goalContinuationLimit
 	requestUserInputTimeout := a.requestUserInputTimeout
 	workspaceDependencies := a.workspaceDependencies
 	cliBin := a.cmd
@@ -675,7 +717,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		extraEnv = append(extraEnv, "CODEX_HOME="+codexHome)
 	}
 
-	return newCodexSession(ctx, cliBin, cliExtraArgs, workDir, model, reasoningEffort, mode, sessionID, baseURL, extraEnv, provName, systemPrompt, appendPrompt, developerPrompt)
+	return newCodexSession(ctx, cliBin, cliExtraArgs, workDir, model, reasoningEffort, mode, sessionID, baseURL, extraEnv, provName, systemPrompt, appendPrompt, developerPrompt, goalContinuationOptions{Enabled: goalAutoContinue, Prompt: goalPrompt, Limit: goalLimit})
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
@@ -774,6 +816,15 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 		opts["env"] = env
 	}
 	opts["allowed_tools"] = append([]string(nil), a.allowedTools...)
+	if a.goalAutoContinue {
+		opts["goal_auto_continue"] = true
+	}
+	if a.goalContinuationPrompt != "" {
+		opts["goal_continuation_prompt"] = a.goalContinuationPrompt
+	}
+	if a.goalContinuationLimit > 0 {
+		opts["goal_max_continuations"] = a.goalContinuationLimit
+	}
 	if a.requestUserInputTimeout > 0 && a.requestUserInputTimeout != defaultRequestUserInputTimeout {
 		opts["request_user_input_timeout_mins"] = int64(a.requestUserInputTimeout / time.Minute)
 	}

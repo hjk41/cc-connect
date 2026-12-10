@@ -83,7 +83,7 @@ const (
 
 func newScopedEngine(t *testing.T) (*Engine, *stubPlatformEngine, *scopedKeyPlatform, string) {
 	t.Helper()
-	baseDir := t.TempDir()
+	baseDir := realTempDir(t)
 	sharedRaw := filepath.Join(baseDir, "repo-shared")
 	otherRaw := filepath.Join(baseDir, "repo-other")
 	for _, dir := range []string{sharedRaw, otherRaw} {
