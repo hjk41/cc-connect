@@ -330,3 +330,86 @@ func TestReasoningEffort(t *testing.T) {
 		t.Fatalf("effort = %q, want empty for unknown value", got)
 	}
 }
+
+func TestAgyACPInitMetadataFeedsSharedModelCacheAcrossWorkspaces(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	// Use an isolated pool and a failing binary so any unexpected `agy models`
+	// subprocess invocation fails instead of masking a cache hit.
+	pool := newAgyACPProcessPool()
+	failingCmd := testutil.Shell(t, filepath.Join(t.TempDir(), "failing-agy"), "#!/bin/sh\nexit 1\n")
+
+	sess := newUnitAgyACPSession()
+	defer sess.cancel()
+	sess.absorbInitMetadata(
+		&struct {
+			CurrentModelID  string `json:"currentModelId"`
+			AvailableModels []struct {
+				ModelID string `json:"modelId"`
+				Name    string `json:"name"`
+			} `json:"availableModels"`
+		}{
+			CurrentModelID: "gemini-4-carbon-high",
+			AvailableModels: []struct {
+				ModelID string `json:"modelId"`
+				Name    string `json:"name"`
+			}{
+				{ModelID: "gemini-4-neon-xhigh", Name: "Gemini 4 Neon (XHigh)"},
+				{ModelID: "gemini-4-carbon-high", Name: "Gemini 4 Carbon (High)"},
+				{ModelID: "gemini-4-neon-xhigh", Name: "Duplicate Ignored"},
+			},
+		},
+		nil,
+		nil,
+	)
+
+	learned := sess.AvailableModels()
+	want := []core.ModelOption{
+		{Name: "gemini-4-neon-xhigh", Desc: "Gemini 4 Neon (XHigh)"},
+		{Name: "gemini-4-carbon-high", Desc: "Gemini 4 Carbon (High)"},
+	}
+	if !reflect.DeepEqual(learned, want) {
+		t.Fatalf("sess.AvailableModels() = %#v, want %#v", learned, want)
+	}
+
+	wsA := &Agent{
+		cmd:       failingCmd,
+		workDir:   t.TempDir(),
+		activeIdx: -1,
+		acpPool:   pool,
+	}
+	wsB := &Agent{
+		cmd:       failingCmd,
+		workDir:   t.TempDir(),
+		activeIdx: -1,
+		acpPool:   pool,
+	}
+	otherProfile := &Agent{
+		cmd:          failingCmd,
+		cliExtraArgs: []string{"--app-data-dir", "other-profile"},
+		workDir:      t.TempDir(),
+		activeIdx:    -1,
+		acpPool:      pool,
+	}
+
+	wsA.recordModels(learned)
+
+	// Sibling workspace with the same profile key gets ACP-learned models immediately.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if got := wsB.AvailableModels(shortCtx); !reflect.DeepEqual(got, want) {
+		t.Fatalf("sibling workspace AvailableModels() = %#v, want %#v", got, want)
+	}
+
+	// A different profile key must not inherit wsA's cached models.
+	if got := otherProfile.AvailableModels(shortCtx); !reflect.DeepEqual(got, defaultAntigravityModels()) {
+		t.Fatalf("otherProfile AvailableModels() = %#v, want default fallback", got)
+	}
+
+	// Switching/clearing active provider must not deadlock when invalidating the shared pool cache.
+	wsA.SetProviders([]core.ProviderConfig{{Name: "alt"}})
+	if !wsA.SetActiveProvider("alt") || !wsA.SetActiveProvider("") {
+		t.Fatal("SetActiveProvider failed")
+	}
+}

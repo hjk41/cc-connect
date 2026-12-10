@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	modelsFetchTimeout = 15 * time.Second
+	modelsFetchTimeout = 45 * time.Second
 	modelsCacheTTL     = 30 * time.Minute
 )
 
@@ -72,20 +72,73 @@ func (a *Agent) cliModels(ctx context.Context) []core.ModelOption {
 
 func (a *Agent) cachedCLIModels(requireFresh bool) ([]core.ModelOption, bool) {
 	a.modelsMu.Lock()
-	defer a.modelsMu.Unlock()
-	if len(a.cachedModels) == 0 {
-		return nil, false
+	if len(a.cachedModels) > 0 && (!requireFresh || time.Since(a.cachedModelsAt) < modelsCacheTTL) {
+		models := cloneModelOptions(a.cachedModels)
+		a.modelsMu.Unlock()
+		return models, true
 	}
-	if requireFresh && time.Since(a.cachedModelsAt) >= modelsCacheTTL {
-		return nil, false
+	a.modelsMu.Unlock()
+
+	if profileKey, hasCustomRunner := a.modelsProfileKeyAndRunner(); !hasCustomRunner && profileKey != "" {
+		if models, ok := a.processPool().cachedModels(profileKey, requireFresh); ok {
+			return models, true
+		}
 	}
-	return cloneModelOptions(a.cachedModels), true
+	return nil, false
 }
 
-func (a *Agent) invalidateCLIModelsCache() {
+func (a *Agent) recordModels(models []core.ModelOption) {
+	if a == nil || len(models) == 0 {
+		return
+	}
+	cloned := cloneModelOptions(models)
+	a.modelsMu.Lock()
+	a.cachedModels = cloned
+	a.cachedModelsAt = time.Now()
+	a.modelsMu.Unlock()
+
+	if profileKey, hasCustomRunner := a.modelsProfileKeyAndRunner(); !hasCustomRunner && profileKey != "" {
+		a.processPool().recordModels(profileKey, cloned)
+	}
+}
+
+func (a *Agent) invalidateCLIModelsCacheLocked() {
 	a.modelsMu.Lock()
 	a.cachedModelsAt = time.Time{}
 	a.modelsMu.Unlock()
+	if a.modelsRunner == nil {
+		if profileKey := a.modelsProfileKeyLocked(); profileKey != "" {
+			pool := a.acpPool
+			if pool == nil {
+				pool = defaultAgyACPPool
+			}
+			pool.invalidateModels(profileKey)
+		}
+	}
+}
+
+func (a *Agent) modelsProfileKeyAndRunner() (string, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.modelsRunner != nil {
+		return "", true
+	}
+	return a.modelsProfileKeyLocked(), false
+}
+
+func (a *Agent) modelsProfileKeyLocked() string {
+	if strings.TrimSpace(a.cmd) == "" {
+		return ""
+	}
+	keyEnv := append(append([]string(nil), a.configEnv...), a.providerEnvLocked()...)
+	spec := agyACPProcessSpec{
+		command:   a.cmd,
+		extraArgs: a.cliExtraArgs,
+		keyEnv:    keyEnv,
+		hasKeyEnv: true,
+	}
+	_, profileKey := spec.keys()
+	return profileKey
 }
 
 // refreshCLIModels starts a single-flight background fetch of `<cmd> models`
@@ -147,10 +200,7 @@ func (a *Agent) refreshCLIModels() <-chan struct{} {
 			return
 		}
 
-		a.modelsMu.Lock()
-		a.cachedModels = parsed
-		a.cachedModelsAt = time.Now()
-		a.modelsMu.Unlock()
+		a.recordModels(parsed)
 	}()
 
 	return done
@@ -165,7 +215,7 @@ func runCLIModels(ctx context.Context, command string, extraArgs []string, workD
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
-	cmd.Env = core.MergeEnv(os.Environ(), extraEnv)
+	cmd.Env = core.MergeEnv(os.Environ(), append([]string{"AGY_CLI_DISABLE_AUTO_UPDATE=true"}, extraEnv...))
 	cmd.WaitDelay = time.Second
 
 	var stderr bytes.Buffer

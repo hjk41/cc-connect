@@ -114,6 +114,7 @@ type agyACPSession struct {
 	elicitations          map[string]*agyElicitationState
 	baseModels            []string
 	modelDisplayNames     map[string]string
+	availableModels       []core.ModelOption
 	thoughtLevels         []string
 	reportedModel         string
 	reportedEffort        string
@@ -393,13 +394,27 @@ func (s *agyACPSession) absorbInitMetadata(
 	},
 ) {
 	s.stateMu.Lock()
+	if s.modelDisplayNames == nil {
+		s.modelDisplayNames = make(map[string]string)
+	}
+	var learnedModels []core.ModelOption
+	seenModels := make(map[string]struct{})
 	if models != nil {
 		if models.CurrentModelID != "" && s.reportedModel == "" {
 			s.reportedModel = models.CurrentModelID
 		}
 		for _, m := range models.AvailableModels {
-			if m.ModelID != "" && m.Name != "" {
-				s.modelDisplayNames[m.ModelID] = m.Name
+			id := strings.TrimSpace(m.ModelID)
+			if id == "" {
+				continue
+			}
+			name := strings.TrimSpace(m.Name)
+			if name != "" {
+				s.modelDisplayNames[id] = name
+			}
+			if _, dup := seenModels[id]; !dup {
+				seenModels[id] = struct{}{}
+				learnedModels = append(learnedModels, core.ModelOption{Name: id, Desc: name})
 			}
 		}
 	}
@@ -407,6 +422,7 @@ func (s *agyACPSession) absorbInitMetadata(
 		s.currentMode = modes.CurrentModeID
 	}
 	var learnedLevels []string
+	var configModels []core.ModelOption
 	for _, opt := range configOptions {
 		switch {
 		case opt.Category == "model" || opt.ID == "model":
@@ -415,11 +431,14 @@ func (s *agyACPSession) absorbInitMetadata(
 			}
 			var bases []string
 			for _, choice := range opt.Options {
-				if choice.Value != "" {
-					bases = append(bases, choice.Value)
-					if choice.Name != "" {
-						s.modelDisplayNames[choice.Value] = choice.Name
+				val := strings.TrimSpace(choice.Value)
+				if val != "" {
+					bases = append(bases, val)
+					name := strings.TrimSpace(choice.Name)
+					if name != "" {
+						s.modelDisplayNames[val] = name
 					}
+					configModels = append(configModels, core.ModelOption{Name: val, Desc: name})
 				}
 			}
 			if len(bases) > 0 {
@@ -445,11 +464,22 @@ func (s *agyACPSession) absorbInitMetadata(
 			}
 		}
 	}
+	if len(learnedModels) > 0 {
+		s.availableModels = learnedModels
+	} else if len(configModels) > 0 {
+		s.availableModels = configModels
+	}
 	cb := s.onCapabilities
 	s.stateMu.Unlock()
 	if cb != nil && len(learnedLevels) > 0 {
 		cb(learnedLevels)
 	}
+}
+
+func (s *agyACPSession) AvailableModels() []core.ModelOption {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return cloneModelOptions(s.availableModels)
 }
 
 func (s *agyACPSession) setACPOption(method string, params map[string]any, optional bool) error {

@@ -182,17 +182,67 @@ type agyACPProcessStart struct {
 	err  error
 }
 
+type agyCachedModelsEntry struct {
+	models    []core.ModelOption
+	updatedAt time.Time
+}
+
 type agyACPProcessPool struct {
 	mu       sync.Mutex
 	procs    map[string]*agyACPProcess
 	starting map[string]*agyACPProcessStart
+	models   map[string]agyCachedModelsEntry
 }
 
 func newAgyACPProcessPool() *agyACPProcessPool {
 	return &agyACPProcessPool{
 		procs:    make(map[string]*agyACPProcess),
 		starting: make(map[string]*agyACPProcessStart),
+		models:   make(map[string]agyCachedModelsEntry),
 	}
+}
+
+func (p *agyACPProcessPool) recordModels(profileKey string, models []core.ModelOption) {
+	if p == nil || profileKey == "" || len(models) == 0 {
+		return
+	}
+	p.mu.Lock()
+	if p.models == nil {
+		p.models = make(map[string]agyCachedModelsEntry)
+	}
+	p.models[profileKey] = agyCachedModelsEntry{
+		models:    cloneModelOptions(models),
+		updatedAt: time.Now(),
+	}
+	p.mu.Unlock()
+}
+
+func (p *agyACPProcessPool) cachedModels(profileKey string, requireFresh bool) ([]core.ModelOption, bool) {
+	if p == nil || profileKey == "" {
+		return nil, false
+	}
+	p.mu.Lock()
+	entry, ok := p.models[profileKey]
+	p.mu.Unlock()
+	if !ok || len(entry.models) == 0 {
+		return nil, false
+	}
+	if requireFresh && time.Since(entry.updatedAt) >= modelsCacheTTL {
+		return nil, false
+	}
+	return cloneModelOptions(entry.models), true
+}
+
+func (p *agyACPProcessPool) invalidateModels(profileKey string) {
+	if p == nil || profileKey == "" {
+		return
+	}
+	p.mu.Lock()
+	if entry, ok := p.models[profileKey]; ok {
+		entry.updatedAt = time.Time{}
+		p.models[profileKey] = entry
+	}
+	p.mu.Unlock()
 }
 
 var defaultAgyACPPool = newAgyACPProcessPool()

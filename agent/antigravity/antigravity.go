@@ -391,6 +391,9 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 			return nil, err
 		}
 		a.activeACP.Store(sess)
+		if models := sess.AvailableModels(); len(models) > 0 {
+			a.recordModels(models)
+		}
 		return sess, nil
 	}
 	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
@@ -562,14 +565,14 @@ func (a *Agent) SetActiveProvider(name string) bool {
 	defer a.mu.Unlock()
 	if name == "" {
 		a.activeIdx = -1
-		a.invalidateCLIModelsCache()
+		a.invalidateCLIModelsCacheLocked()
 		slog.Info("antigravity: provider cleared")
 		return true
 	}
 	for i, p := range a.providers {
 		if p.Name == name {
 			a.activeIdx = i
-			a.invalidateCLIModelsCache()
+			a.invalidateCLIModelsCacheLocked()
 			slog.Info("antigravity: provider switched", "provider", name)
 			return true
 		}
