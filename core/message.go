@@ -512,6 +512,16 @@ type UserQuestionOption struct {
 	Description string `json:"description"`
 }
 
+// ResultStatus is explicit terminal outcome evidence from an agent protocol.
+// The zero value means the protocol did not establish success or failure.
+type ResultStatus string
+
+const (
+	ResultStatusUnknown ResultStatus = ""
+	ResultStatusSuccess ResultStatus = "success"
+	ResultStatusError   ResultStatus = "error"
+)
+
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
 	Type         EventType
@@ -529,12 +539,13 @@ type Event struct {
 	// Partial, for EventToolResult, means Content/ToolResult is a non-final
 	// snapshot of the tool output so far. A later EventToolResult with the same
 	// ToolCallID supersedes it. Agents that only emit final results leave it false.
-	Partial   bool
-	SessionID string         // agent-managed session ID for conversation continuity
-	RequestID string         // unique request ID for EventPermissionRequest
-	Questions []UserQuestion // populated when ToolName == "AskUserQuestion"
-	Done      bool
-	Error     error
+	Partial      bool
+	SessionID    string         // agent-managed session ID for conversation continuity
+	RequestID    string         // unique request ID for EventPermissionRequest
+	Questions    []UserQuestion // populated when ToolName == "AskUserQuestion"
+	Done         bool
+	ResultStatus ResultStatus // terminal evidence; absent is unknown, not success
+	Error        error
 	// Delta, for EventThinking, means Content is an incremental fragment of one
 	// streaming thinking block. Consecutive Delta thinking events are concatenated
 	// verbatim (no separator). Agents that emit whole blocks leave it false.

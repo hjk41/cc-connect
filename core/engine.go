@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -771,6 +772,8 @@ type modelSwitchState struct {
 // pendingPermission represents a permission request waiting for user response.
 type pendingPermission struct {
 	RequestID       string
+	CallbackID      string     // unique per prompt, including across agent restarts
+	respondMu       sync.Mutex // serializes decisions for this prompt
 	ToolName        string
 	ToolInput       map[string]any
 	InputPreview    string
@@ -1242,9 +1245,10 @@ func (e *Engine) GetSessions() *SessionManager {
 	return e.sessions
 }
 
-// AddCommand registers a custom slash command.
-func (e *Engine) AddCommand(name, description, prompt, exec, workDir, source string) {
-	e.commands.Add(name, description, prompt, exec, workDir, source)
+// AddCommand registers a custom slash command. An optional quiet flag marks an
+// exec command quiet atomically on registration (see CustomCommand.Quiet).
+func (e *Engine) AddCommand(name, description, prompt, exec, workDir, source string, quiet ...bool) {
+	e.commands.Add(name, description, prompt, exec, workDir, source, quiet...)
 }
 
 // ClearCommands removes all commands from the given source.
@@ -3170,6 +3174,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		UserID:     msg.UserID,
 		UserName:   msg.UserName,
 		Content:    msg.Content,
+		// Not yet merged into Content (below): a reply that only
+		// mentions the bot carries its whole request here.
+		ExtraContent: msg.ExtraContent,
 	})
 	e.processMessage(p, msg)
 }
@@ -3639,6 +3646,12 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 // the event loop sends it after the current turn's EventResult is received.
 // Returns true if the message was successfully queued, false otherwise.
 func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiveKey string) bool {
+	return e.queueBusySessionMessage(p, msg, interactiveKey, MsgMessageQueued)
+}
+
+// queueBusySessionMessage is queueMessageForBusySession with the reply sent
+// once the message is queued.
+func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKey string, notice MsgKey) bool {
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[interactiveKey]
 	if !hasState || state == nil {
@@ -3716,7 +3729,7 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 		"user", msg.UserName,
 		"queue_depth", queueDepth,
 	)
-	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
+	e.reply(p, msg.ReplyCtx, e.i18n.T(notice))
 	return true
 }
 
@@ -3919,6 +3932,28 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 		return false
 	}
 found:
+	pending.respondMu.Lock()
+	defer pending.respondMu.Unlock()
+	state.mu.Lock()
+	current := state.pending == pending && !state.stopped
+	state.mu.Unlock()
+	if !current {
+		return true
+	}
+	if msg.IsPermissionResponse && strings.HasPrefix(content, "perm:") {
+		parts := strings.SplitN(content, ":", 3)
+		if len(parts) != 3 || pending.CallbackID == "" || parts[1] != pending.CallbackID || len(pending.Questions) > 0 {
+			return true
+		}
+		switch parts[2] {
+		case "allow", "deny":
+			content = parts[2]
+		case "allow_all":
+			content = "allow all"
+		default:
+			return true
+		}
+	}
 
 	// An option click from an AskUserQuestion card is never a permission
 	// decision, and a click on an earlier question's card must not answer
@@ -6946,6 +6981,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			pending := &pendingPermission{
 				RequestID:    event.RequestID,
+				CallbackID:   rand.Text(),
 				ToolName:     event.ToolName,
 				ToolInput:    event.ToolInputRaw,
 				InputPreview: event.ToolInput,
@@ -6965,7 +7001,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				toolInput := truncateIf(event.ToolInput, permLimit)
 				prompt := fmt.Sprintf(e.i18n.T(MsgPermissionPrompt), event.ToolName, toolInput)
-				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput)
+				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, pending.CallbackID)
 			}
 
 			// Stop idle timer while waiting for user permission response;
@@ -8074,9 +8110,19 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 	// When the session is idle, injecting via agentSession.Send bypasses the
 	// session lock and races with concurrent normal messages on the CLI's
 	// stdin, so reject instead.
-	_, sessions := e.sessionContextForKey(msg.SessionKey)
-	if session := sessions.GetOrCreateActive(msg.SessionKey); !session.Busy() {
+	agent, sessions := e.sessionContextForKey(msg.SessionKey)
+	session := sessions.GetOrCreateActive(msg.SessionKey)
+	if !session.Busy() {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
+		return
+	}
+	if perTurn, ok := state.agentSession.(PerTurnProcessSession); ok && perTurn.SpawnsProcessPerTurn() {
+		// Send would start a second agent process on the same conversation
+		// (see PerTurnProcessSession): run the P.S. as the next turn instead.
+		state.mu.Lock()
+		workspaceDir := state.workspaceDir
+		state.mu.Unlock()
+		e.queuePsAsNextTurn(p, msg, text, iKey, workspaceDir, session, sessions, agent)
 		return
 	}
 	if err := state.agentSession.Send(text, "", nil, nil); err != nil {
@@ -8085,6 +8131,24 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 		return
 	}
 	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSent))
+}
+
+// queuePsAsNextTurn queues a /ps text like a message sent while the session
+// is busy, telling the user it runs after the current turn rather than in it.
+// workspaceDir is the running turn's workspace (interactiveState.workspaceDir).
+func (e *Engine) queuePsAsNextTurn(p Platform, msg *Message, text, interactiveKey, workspaceDir string, session *Session, sessions *SessionManager, agent Agent) {
+	queued := *msg
+	queued.Content = text
+	queued.Images, queued.Files = nil, nil
+	if !e.queueBusySessionMessage(p, &queued, interactiveKey, MsgPsQueued) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSendFailed))
+		return
+	}
+	// As for a queued message: the turn may have ended between the Busy
+	// check and the append, leaving no event loop to drain the queue.
+	if g, ok := session.TryLock(); ok {
+		go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, g)
+	}
 }
 
 // matchPrefix finds a unique command matching the given prefix.
@@ -13963,7 +14027,7 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 
 // sendPermissionPrompt sends a permission prompt with interactive buttons when
 // the platform supports them. Fallback chain: InlineButtonSender → CardSender → plain text.
-func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput string) {
+func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput, callbackID string) {
 	e.hooks.Emit(HookEvent{
 		Event:    HookEventPermissionRequested,
 		Platform: p.Name(),
@@ -13996,19 +14060,13 @@ func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName
 	// Try card with buttons (Feishu/Lark)
 	if supportsCards(p) {
 		body := fmt.Sprintf(e.i18n.T(MsgPermCardBody), toolName, toolInput)
-		extra := func(label, color string) map[string]string {
-			return map[string]string{
-				"perm_label": label,
-				"perm_color": color,
-				"perm_body":  body,
-			}
-		}
+		extra := map[string]string{"perm_request_id": callbackID}
 		allowBtn := CardButton{Text: e.i18n.T(MsgPermBtnAllow), Type: "primary", Value: "perm:allow",
-			Extra: extra("✅ "+e.i18n.T(MsgPermBtnAllow), "green")}
+			Extra: extra}
 		denyBtn := CardButton{Text: e.i18n.T(MsgPermBtnDeny), Type: "danger", Value: "perm:deny",
-			Extra: extra("❌ "+e.i18n.T(MsgPermBtnDeny), "red")}
+			Extra: extra}
 		allowAllBtn := CardButton{Text: e.i18n.T(MsgPermBtnAllowAll), Type: "default", Value: "perm:allow_all",
-			Extra: extra("✅ "+e.i18n.T(MsgPermBtnAllowAll), "green")}
+			Extra: extra}
 
 		card := NewCard().
 			Title(e.i18n.T(MsgPermCardTitle), "orange").
@@ -17197,7 +17255,67 @@ func (e *Engine) executeShellCommand(p Platform, msg *Message, cmd *CustomComman
 		workDir, _ = os.Getwd()
 	}
 
+	if cmd.Quiet {
+		_ = e.runShellQuiet(p, msg.ReplyCtx, execCmd, workDir, 60*time.Second, 4000)
+		return
+	}
 	_ = e.runShellWithProgress(p, msg.ReplyCtx, execCmd, workDir, 60*time.Second, 4000)
+}
+
+// runShellQuiet runs a quiet exec command (CustomCommand.Quiet): no progress
+// message, stdout sent as plain text and nothing at all when it is empty. A
+// failure is reported like runShellWithProgress reports it, preserving both
+// stdout and stderr; a timeout likewise.
+func (e *Engine) runShellQuiet(p Platform, replyCtx any, command, workDir string, timeout time.Duration, maxOutput int) error {
+	cmdLabel := truncateStr(command, 60)
+	ctx, cancel := context.WithTimeout(e.ctx, timeout)
+	defer cancel()
+	cmd := shellExecCommand(ctx, e.shell, e.shellFlag, e.shellProfile, command)
+	cmd.Dir = workDir
+	cmd.WaitDelay = time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	out := strings.TrimSpace(stdout.String())
+	errOut := strings.TrimSpace(stderr.String())
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		combined := joinShellStreams(out, errOut)
+		e.send(p, replyCtx, e.formatShellTimeout(cmdLabel, combined, maxOutput))
+		return fmt.Errorf("command timed out after %s", timeout)
+	}
+	// If the command itself exited 0 and only WaitDelay expired because a
+	// background child kept stdout/stderr open, do not report a failure.
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0 {
+		err = nil
+	}
+	if err != nil {
+		detail := joinShellStreams(out, errOut)
+		if detail == "" {
+			detail = err.Error()
+		}
+		exitCode := -1
+		if cmd.ProcessState != nil {
+			exitCode = cmd.ProcessState.ExitCode()
+		}
+		e.reply(p, replyCtx, fmt.Sprintf("❌ `%s` (exit code %d)\n```\n%s\n```", cmdLabel, exitCode, truncateRunes(detail, maxOutput)))
+		return err
+	}
+	if out != "" {
+		e.reply(p, replyCtx, truncateRunes(out, maxOutput))
+	}
+	return nil
+}
+
+func joinShellStreams(stdout, stderr string) string {
+	switch {
+	case stdout != "" && stderr != "":
+		return stdout + "\n" + stderr
+	case stdout != "":
+		return stdout
+	default:
+		return stderr
+	}
 }
 
 func (e *Engine) cmdCommands(p Platform, msg *Message, args []string) {

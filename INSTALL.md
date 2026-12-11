@@ -24,7 +24,7 @@ Don't guess values—always ask the user to choose via interactive prompts.
 
 ### Option A: Build this fork from source
 
-Requires Go 1.25+, Node.js 24, pnpm 10, and Make. The commands below use a POSIX shell; Windows users can build in Git Bash or choose a fork release when available.
+Requires Go 1.26+, Node.js 24, pnpm 10, and Make. The commands below use a POSIX shell; Windows users can build in Git Bash or choose a fork release when available.
 
 ```bash
 git clone https://github.com/hjk41/cc-connect.git
