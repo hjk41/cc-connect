@@ -202,6 +202,9 @@ func testPoppedQueuedMessageSurvivesGenerationTransfer(t *testing.T, cleanupFirs
 	if old.Alive() {
 		t.Fatal("watchdog must confirm process death")
 	}
+	session.mu.Lock()
+	session.busySince = time.Now().Add(-time.Second) // independent of the OS clock resolution
+	session.mu.Unlock()
 	_, broken := session.breakStaleLockIfGeneration(time.Nanosecond, gen)
 	state.mu.Unlock()
 	e.interactiveMu.Unlock()
