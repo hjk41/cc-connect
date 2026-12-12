@@ -120,3 +120,36 @@ func TestKimi_SessionResume_ModelFollowsProvider(t *testing.T) {
 		t.Fatalf("post-restore model = %q, want model-from-p2", m)
 	}
 }
+
+func TestStorageEnvOnlyForwardsCodeHome(t *testing.T) {
+	a := &Agent{
+		configEnv: []string{"KIMI_CODE_HOME=/cfg", "SECRET_TOKEN=cfg-secret"},
+		providers: []core.ProviderConfig{
+			{
+				Name:   "alt",
+				APIKey: "secret-api-key",
+				Env: map[string]string{
+					"KIMI_CODE_HOME": "/provider",
+					"OTHER_SECRET":   "provider-secret",
+				},
+			},
+		},
+		activeIdx:  0,
+		sessionEnv: []string{"KIMI_CODE_HOME=/session", "SESSION_SECRET=sess-secret"},
+	}
+
+	got := a.storageEnv()
+	want := []string{
+		"KIMI_CODE_HOME=/cfg",
+		"KIMI_CODE_HOME=/provider",
+		"KIMI_CODE_HOME=/session",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("storageEnv() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("storageEnv()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

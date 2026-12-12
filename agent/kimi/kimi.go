@@ -471,9 +471,22 @@ func (a *Agent) providerEnvLocked() []string {
 func (a *Agent) storageEnv() []string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	env := append([]string(nil), a.configEnv...)
-	env = append(env, a.providerEnvLocked()...)
-	return append(env, a.sessionEnv...)
+	var env []string
+	appendCodeHome := func(entries []string) {
+		for _, entry := range entries {
+			if strings.HasPrefix(entry, "KIMI_CODE_HOME=") {
+				env = append(env, entry)
+			}
+		}
+	}
+	appendCodeHome(a.configEnv)
+	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
+		if v, ok := a.providers[a.activeIdx].Env["KIMI_CODE_HOME"]; ok {
+			env = append(env, "KIMI_CODE_HOME="+v)
+		}
+	}
+	appendCodeHome(a.sessionEnv)
+	return env
 }
 
 // kimiSessionsBaseDirs returns the session storage roots of both CLI
