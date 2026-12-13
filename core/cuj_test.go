@@ -3332,6 +3332,7 @@ func TestCUJ_ProgressCardFailureStaysBounded(t *testing.T) {
 	p := &flakyCardCUJPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, failUpdates: true}
 	agent := &cujAgent{}
 	e := NewEngine("test", agent, []Platform{p}, t.TempDir()+"/sessions.json", LangEnglish)
+	registerCUJEngineCleanup(t, e)
 	e.display.ProgressUpdateInterval = 0
 	env := &cujEnv{t: t, engine: e, plat: &p.stubPlatformEngine, agent: agent}
 
