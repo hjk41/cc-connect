@@ -14,6 +14,9 @@ func (p *Platform) SessionActorAllowed(key, actor string) bool {
 	if actor == "" || len(parts) < 2 || parts[0] != p.Name() || parts[1] == "" {
 		return false
 	}
+	if p.strictInbound && !p.isSenderAllowed(actor, parts[1]) {
+		return false
+	}
 	if len(parts) == 2 {
 		return true // Explicit shared-channel key; commands are gated by core.
 	}

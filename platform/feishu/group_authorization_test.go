@@ -163,3 +163,35 @@ func TestNewPlatform_GroupMemberGrantsRequireExplicitChatIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionActorAllowed_StrictInboundGroupMembers(t *testing.T) {
+	p := &Platform{
+		platformName:      "feishu",
+		allowFrom:         "ou_owner",
+		allowGroupMembers: "oc_team",
+		strictInbound:     true,
+	}
+	for _, tc := range []struct {
+		name, key, actor string
+		want             bool
+	}{
+		{"group member in private session key", "feishu:oc_team:ou_member", "ou_member", true},
+		{"group member in shared root session key", "feishu:oc_team:root:om_1", "ou_member", true},
+		{"group member in other group denied", "feishu:oc_other:ou_member", "ou_member", false},
+		{"group member in private chat denied", "feishu:oc_private:ou_member", "ou_member", false},
+		{"owner in private chat allowed", "feishu:oc_private:ou_owner", "ou_owner", true},
+		{"mismatched private session actor denied", "feishu:oc_team:ou_owner", "ou_member", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := p.SessionActorAllowed(tc.key, tc.actor); got != tc.want {
+				t.Fatalf("SessionActorAllowed(%q, %q) = %v, want %v", tc.key, tc.actor, got, tc.want)
+			}
+		})
+	}
+	if err := p.SetAccessLists("ou_owner", ""); err != nil {
+		t.Fatal(err)
+	}
+	if p.SessionActorAllowed("feishu:oc_team:ou_member", "ou_member") {
+		t.Fatal("revoked group member was still allowed under strictInbound")
+	}
+}
