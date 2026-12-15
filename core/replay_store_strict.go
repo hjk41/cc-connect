@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -255,17 +256,30 @@ func (s *replayStore) persistStrictLocked(next map[string]replayClaim) error {
 	if err := s.strictWriteStage("before_dir_sync", true); err != nil {
 		return err
 	}
+	if err := syncLedgerDir(dir); err != nil {
+		return fmt.Errorf("%w: %v", ErrReplayIndeterminate, err)
+	}
+	if err := s.strictWriteStage("after_dir_sync", true); err != nil {
+		return err
+	}
+	return nil
+}
+
+func syncLedgerDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		// Windows does not support FlushFileBuffers (File.Sync) on a directory
+		// handle opened read-only and returns ERROR_ACCESS_DENIED. The temp file
+		// was already synced before os.Rename.
+		return nil
+	}
 	d, err := os.Open(dir)
 	if err != nil {
-		return fmt.Errorf("%w: open ledger directory: %v", ErrReplayIndeterminate, err)
+		return fmt.Errorf("open ledger directory: %v", err)
 	}
 	err = d.Sync()
 	closeErr := d.Close()
 	if err != nil || closeErr != nil {
-		return fmt.Errorf("%w: sync ledger directory: %v, close: %v", ErrReplayIndeterminate, err, closeErr)
-	}
-	if err := s.strictWriteStage("after_dir_sync", true); err != nil {
-		return err
+		return fmt.Errorf("sync ledger directory: %v, close: %v", err, closeErr)
 	}
 	return nil
 }
