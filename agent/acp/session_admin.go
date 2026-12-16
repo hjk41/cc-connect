@@ -117,7 +117,7 @@ func deleteSessionOnTransport(ctx context.Context, tr *transport, sessionID stri
 // the stored id and start a fresh session; doing that because of a
 // transient error, or because the agent cannot list sessions, would
 // destroy the user's conversation. Uncertainty keeps the id.
-func (a *Agent) ValidateSessionID(ctx context.Context, sessionID string) bool {
+func (a *Agent) ValidateSessionID(ctx context.Context, sessionID, _ string) bool {
 	if strings.TrimSpace(sessionID) == "" {
 		return false
 	}

@@ -397,7 +397,7 @@ func TestAgyACPSharedProcess_MultiWorkspaceReusesSingleProcess(t *testing.T) {
 	if title := aAdmin.GetSessionTitle(s1.CurrentSessionID()); title != "Title for "+s1.CurrentSessionID() {
 		t.Fatalf("GetSessionTitle = %q", title)
 	}
-	if !aAdmin.ValidateSessionID(context.Background(), s1.CurrentSessionID()) {
+	if !aAdmin.ValidateSessionID(context.Background(), s1.CurrentSessionID(), "") {
 		t.Fatal("ValidateSessionID(s1) = false, want true")
 	}
 

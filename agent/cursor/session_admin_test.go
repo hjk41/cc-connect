@@ -32,7 +32,7 @@ func TestCursorInterfacesAndMemory(t *testing.T) {
 	if a.GlobalMemoryFile() != "" {
 		t.Fatalf("global memory = %q, want empty", a.GlobalMemoryFile())
 	}
-	if a.ValidateSessionID(context.Background(), "") || a.ValidateSessionID(context.Background(), "../x") {
+	if a.ValidateSessionID(context.Background(), "", "") || a.ValidateSessionID(context.Background(), "../x", "") {
 		t.Fatal("expected invalid ids to fail validation")
 	}
 }
@@ -100,10 +100,10 @@ func TestGetSessionHistory_OrderedMultilineFiltered(t *testing.T) {
 	if len(limited) != 1 || limited[0].Role != "assistant" {
 		t.Fatalf("limit = %#v", limited)
 	}
-	if !a.ValidateSessionID(context.Background(), sessionID) {
+	if !a.ValidateSessionID(context.Background(), sessionID, "") {
 		t.Fatal("expected valid session")
 	}
-	if a.ValidateSessionID(context.Background(), "99999999-9999-9999-9999-999999999999") {
+	if a.ValidateSessionID(context.Background(), "99999999-9999-9999-9999-999999999999", "") {
 		t.Fatal("missing session validated")
 	}
 }
@@ -170,7 +170,7 @@ func TestSafeSessionDir_SymlinkTraversalAndWorkspace(t *testing.T) {
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}
-	if a.ValidateSessionID(context.Background(), linkID) {
+	if a.ValidateSessionID(context.Background(), linkID, "") {
 		t.Fatal("symlink session validated")
 	}
 	if _, err := a.safeSessionDir(linkID); err == nil {
@@ -179,7 +179,7 @@ func TestSafeSessionDir_SymlinkTraversalAndWorkspace(t *testing.T) {
 
 	otherWork := t.TempDir()
 	other := &Agent{workDir: otherWork}
-	if other.ValidateSessionID(context.Background(), sessionID) {
+	if other.ValidateSessionID(context.Background(), sessionID, "") {
 		t.Fatal("cross-workspace session validated")
 	}
 }
@@ -308,7 +308,7 @@ func TestWorkspaceHashSymlinkEscape(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &Agent{workDir: realWork}
-	if a.ValidateSessionID(context.Background(), sessionID) {
+	if a.ValidateSessionID(context.Background(), sessionID, "") {
 		t.Fatal("hash symlink validated another workspace")
 	}
 	if _, err := a.GetSessionHistory(context.Background(), sessionID, 0); err == nil {

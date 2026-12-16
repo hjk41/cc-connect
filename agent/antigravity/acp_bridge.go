@@ -395,7 +395,7 @@ func (a *Agent) GetSessionHistory(ctx context.Context, sessionID string, limit i
 	return proc.getSessionHistory(ctx, sessionID, spec.workDir, limit)
 }
 
-func (a *Agent) ValidateSessionID(ctx context.Context, sessionID string) bool {
+func (a *Agent) ValidateSessionID(ctx context.Context, sessionID, _ string) bool {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return false
