@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -225,10 +226,23 @@ func (cs *cursorSession) Send(prompt string, messageID string, images []core.Ima
 	cs.stdin = stdin
 	cs.stdinMu.Unlock()
 
+	turn := &cursorTurn{lastEvent: time.Now(), done: make(chan struct{})}
+	silentAfter := cursorSilentFinishAfter
+	stalledAfter := cursorStalledFinishAfter
+	grace := cursorKillGrace
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			cs.releaseTurn(gen, stdin)
+		})
+	}
+
 	procDone := make(chan struct{})
-	// Close waits for the process-tree kill as well as readLoop. Otherwise the
-	// root can exit and release the turn before detached tool children are killed.
-	cs.wg.Add(1)
+	// Close waits for the process-tree kill and silent-finish watchdog as well as
+	// readLoop. Otherwise the root can exit and release the turn before detached
+	// tool children are killed. cs.wg is already >= 1 from the turnMu block above.
+	cs.wg.Add(2)
 	go func() {
 		defer cs.wg.Done()
 		select {
@@ -238,7 +252,8 @@ func (cs *cursorSession) Send(prompt string, messageID string, images []core.Ima
 		}
 	}()
 
-	go cs.readLoop(cmd, stdout, &stderrBuf, stdin, gen, procDone)
+	go cs.readLoop(cmd, turn, stdout, &stderrBuf, gen, procDone, release)
+	go cs.watchSilentTurn(cmd, turn, silentAfter, stalledAfter, grace, release)
 
 	return nil
 }
@@ -255,6 +270,226 @@ func (cs *cursorSession) resetTurnState() {
 	cs.streamedPartial.Reset()
 	cs.textMu.Unlock()
 	cs.clearPending()
+}
+
+// cursorSilentFinishAfter is how long a turn may stay silent after assistant
+// text, with no tool call open, before it is finished on the agent's behalf.
+// Cursor moves shell commands that run longer than 30s to the background and
+// then neither emits `result` nor exits until every one of them has ended, so
+// a stuck background command would otherwise hold a finished answer hostage.
+// A variable so tests can shorten it.
+var cursorSilentFinishAfter = 120 * time.Second
+
+// cursorStalledFinishAfter is the longer limit for a turn that went silent
+// without ending on assistant text: the agent is idling until a background
+// command reports back (e.g. `thinking completed`, then nothing until a
+// system/task_notification event), or the stream stalled. A command that
+// never ends would otherwise hold the turn until the global idle timeout.
+var cursorStalledFinishAfter = 15 * time.Minute
+
+// cursorKillGrace is the wait between SIGTERM and SIGKILL when the process
+// group of a turn is torn down.
+var cursorKillGrace = 2 * time.Second
+
+// cursorStalledNotice is appended to the answer when a turn is finished after
+// staying silent for limit without ending on assistant text.
+func cursorStalledNotice(limit time.Duration) string {
+	waited := limit.String()
+	if limit >= time.Minute && limit%time.Minute == 0 {
+		waited = fmt.Sprintf("%d minutes", int(limit/time.Minute))
+	}
+	return fmt.Sprintf("(A background command was still running after %s; stopped waiting and ended this turn. Send the message again if needed.)", waited)
+}
+
+// cursorTurn is the stream state of one Cursor process, shared between its
+// readLoop and its silent-finish watchdog.
+type cursorTurn struct {
+	mu                sync.Mutex
+	lastEvent         time.Time
+	lastAssistantText bool // the most recent stream event was assistant text
+	openTools         int  // tool_call started without a matching completed
+	partial           strings.Builder
+	text              strings.Builder
+	finished          bool          // a result, real or synthesized, was emitted
+	abandoned         bool          // the watchdog finished the turn; drop what follows
+	done              chan struct{} // closed when stdout scanner stops
+}
+
+// observe records one stream event and reports whether it should still be
+// handled; events arriving after the watchdog finished the turn are dropped.
+func (t *cursorTurn) observe(raw map[string]any) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.abandoned {
+		return false
+	}
+	t.lastEvent = time.Now()
+	t.lastAssistantText = false
+	switch eventType, _ := raw["type"].(string); eventType {
+	case "assistant":
+		if text := assistantText(raw); text != "" {
+			_, hasTS := raw["timestamp_ms"]
+			callID, _ := raw["model_call_id"].(string)
+			if hasTS && callID == "" {
+				t.partial.WriteString(text)
+				t.text.WriteString(text)
+			} else {
+				prev := t.partial.String()
+				t.partial.Reset()
+				switch {
+				case prev != "" && text == prev:
+					// Completed snapshot repeats streamed partial deltas.
+				case prev != "" && strings.HasPrefix(text, prev):
+					t.text.WriteString(strings.TrimPrefix(text, prev))
+				default:
+					t.text.WriteString(text)
+				}
+			}
+			t.lastAssistantText = true
+		}
+	case "tool_call":
+		switch subtype, _ := raw["subtype"].(string); subtype {
+		case "started":
+			t.openTools++
+		case "completed":
+			if t.openTools > 0 {
+				t.openTools--
+			}
+		}
+	case "result":
+		t.finished = true
+	}
+	return true
+}
+
+// claimSilentFinish marks the turn as finished by the watchdog when no tool
+// call is open and it has been silent for at least after since assistant
+// text, or for at least stalledAfter since any other event. It returns the
+// assistant text received so far (followed by a notice in the stalled case)
+// and the silence observed.
+func (t *cursorTurn) claimSilentFinish(after, stalledAfter time.Duration) (string, time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.finished || t.openTools > 0 {
+		return "", 0, false
+	}
+	silent := time.Since(t.lastEvent)
+	stalled := !t.lastAssistantText
+	if stalled && (stalledAfter <= 0 || silent < stalledAfter) {
+		return "", 0, false
+	}
+	if !stalled && silent < after {
+		return "", 0, false
+	}
+	t.finished = true
+	t.abandoned = true
+	text := t.text.String()
+	if stalled {
+		if text != "" {
+			text += "\n\n"
+		}
+		text += cursorStalledNotice(stalledAfter)
+	}
+	return text, silent, true
+}
+
+// markEOF seals the turn when readLoop exits the scanner loop. It returns true
+// if the watchdog already abandoned the turn, in which case readLoop must stay
+// silent; otherwise it marks the turn finished so the watchdog cannot claim it.
+func (t *cursorTurn) markEOF() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.abandoned {
+		return true
+	}
+	t.finished = true
+	return false
+}
+
+// touch restarts the silence clock without recording a stream event.
+func (t *cursorTurn) touch() {
+	t.mu.Lock()
+	t.lastEvent = time.Now()
+	t.mu.Unlock()
+}
+
+// assistantText returns the concatenated text parts of an assistant event.
+func assistantText(raw map[string]any) string {
+	msg, _ := raw["message"].(map[string]any)
+	contentArr, _ := msg["content"].([]any)
+	var b strings.Builder
+	for _, contentItem := range contentArr {
+		item, _ := contentItem.(map[string]any)
+		if contentType, _ := item["type"].(string); contentType == "text" {
+			text, _ := item["text"].(string)
+			b.WriteString(text)
+		}
+	}
+	return b.String()
+}
+
+// terminateCursorProcess stops the process tree of a turn: SIGTERM, then
+// forceKillCmd once stdout closed, the session was cancelled, or the grace
+// period ran out.
+func terminateCursorProcess(ctx context.Context, cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) {
+	_ = signalProcessGroup(cmd, syscall.SIGTERM)
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	_ = forceKillCmd(cmd)
+}
+
+// watchSilentTurn finishes a turn whose agent is kept alive by a background
+// shell command: it emits the result the agent never will and tears the
+// process tree down.
+func (cs *cursorSession) watchSilentTurn(cmd *exec.Cmd, turn *cursorTurn, after, stalledAfter, grace time.Duration, release func()) {
+	defer cs.wg.Done()
+	if after <= 0 {
+		return
+	}
+	interval := after / 4
+	if interval <= 0 {
+		interval = time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-turn.done:
+			return
+		case <-cs.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		// A permission request waits on the user, not on a background shell:
+		// leave the turn alone and measure silence from the answer onwards.
+		if cs.hasPendingPermission() {
+			turn.touch()
+			continue
+		}
+		text, silent, ok := turn.claimSilentFinish(after, stalledAfter)
+		if !ok {
+			continue
+		}
+		slog.Warn("cursorSession: background shell still running, finishing turn",
+			"session_id", cs.CurrentSessionID(), "silent_seconds", int(silent.Seconds()))
+		// Release turn ownership before publishing the synthesized result so
+		// the next Send can start while the terminated process exits.
+		release()
+		cs.emit(core.Event{Type: core.EventResult, Content: text, SessionID: cs.CurrentSessionID(), Done: true})
+		terminateCursorProcess(cs.ctx, cmd, turn.done, grace)
+		return
+	}
+}
+
+func (cs *cursorSession) hasPendingPermission() bool {
+	cs.pendingMu.Lock()
+	defer cs.pendingMu.Unlock()
+	return cs.pending != nil
 }
 
 // releaseTurn drops this generation's process state. A newer Send may already
@@ -301,17 +536,9 @@ func (cs *cursorSession) finishTurn() {
 	cs.finishWait(gen)
 }
 
-func (cs *cursorSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, stdin io.WriteCloser, gen uint64, procDone chan struct{}) {
+func (cs *cursorSession) readLoop(cmd *exec.Cmd, turn *cursorTurn, stdout io.ReadCloser, stderrBuf *bytes.Buffer, gen uint64, procDone chan struct{}, release func()) {
 	defer close(procDone)
 	cs.deferTerminal.Store(true)
-	released := false
-	release := func() {
-		if released {
-			return
-		}
-		released = true
-		cs.releaseTurn(gen, stdin)
-	}
 	defer cs.finishWait(gen)
 	defer release()
 
@@ -332,11 +559,25 @@ func (cs *cursorSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf
 			continue
 		}
 
+		if !turn.observe(raw) {
+			break
+		}
 		cs.handleEvent(raw)
 		if cs.terminal.Load() {
 			// Stop reading so a delayed process exit cannot hold the next Send.
 			break
 		}
+	}
+	close(turn.done)
+
+	// Seal EOF against the silent-finish watchdog. If the watchdog already
+	// abandoned this turn and emitted a synthesized result, silently reap the
+	// terminated process without emitting errors or touching cs.terminal.
+	if turn.markEOF() {
+		_ = stdout.Close()
+		release()
+		_ = cmd.Wait()
+		return
 	}
 
 	scanErr := scanner.Err()

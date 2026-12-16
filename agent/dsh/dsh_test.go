@@ -251,10 +251,10 @@ func TestListFiltersWorkDirAndDeleteIsSafe(t *testing.T) {
 	if len(listed) != 1 || listed[0].ID != keepID || listed[0].Title != "keep me" {
 		t.Fatalf("listed = %#v", listed)
 	}
-	if !agent.ValidateSessionID(context.Background(), keepID) {
+	if !agent.ValidateSessionID(context.Background(), keepID, "") {
 		t.Fatal("kept id should validate")
 	}
-	if agent.ValidateSessionID(context.Background(), dropID) {
+	if agent.ValidateSessionID(context.Background(), dropID, "") {
 		t.Fatal("other work dir must not validate")
 	}
 	hist, err := agent.GetSessionHistory(context.Background(), keepID, 0)
@@ -264,7 +264,7 @@ func TestListFiltersWorkDirAndDeleteIsSafe(t *testing.T) {
 	if title := agent.GetSessionTitle(keepID); title != "keep me" {
 		t.Fatalf("title = %q", title)
 	}
-	if agent.ValidateSessionID(context.Background(), "") || agent.ValidateSessionID(context.Background(), "../"+keepID) {
+	if agent.ValidateSessionID(context.Background(), "", "") || agent.ValidateSessionID(context.Background(), "../"+keepID, "") {
 		t.Fatal("empty and traversal ids must be rejected")
 	}
 	agent.excludeProbe(work, keepID)
@@ -324,18 +324,18 @@ func TestValidateSessionIDFromDisk(t *testing.T) {
 	writeSession(t, home, keepID, work, "keep")
 	writeSession(t, home, otherID, other, "other")
 
-	if !agent.ValidateSessionID(context.Background(), keepID) {
+	if !agent.ValidateSessionID(context.Background(), keepID, "") {
 		t.Fatal("matching session should validate")
 	}
-	if agent.ValidateSessionID(context.Background(), otherID) {
+	if agent.ValidateSessionID(context.Background(), otherID, "") {
 		t.Fatal("other work dir should not validate")
 	}
-	if agent.ValidateSessionID(context.Background(), missingID) {
+	if agent.ValidateSessionID(context.Background(), missingID, "") {
 		t.Fatal("missing session should not validate")
 	}
 
 	absent := testAgent(t, map[string]any{"work_dir": work, "dsh_home": t.TempDir()})
-	if absent.ValidateSessionID(context.Background(), keepID) {
+	if absent.ValidateSessionID(context.Background(), keepID, "") {
 		t.Fatal("absent sessions directory is not found")
 	}
 
@@ -344,7 +344,7 @@ func TestValidateSessionIDFromDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	broken := testAgent(t, map[string]any{"work_dir": work, "dsh_home": brokenHome})
-	if !broken.ValidateSessionID(context.Background(), keepID) {
+	if !broken.ValidateSessionID(context.Background(), keepID, "") {
 		t.Fatal("disk read error should keep the id")
 	}
 }

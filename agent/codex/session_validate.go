@@ -13,7 +13,7 @@ import (
 
 var _ core.SessionIDValidator = (*Agent)(nil)
 
-func (a *Agent) ValidateSessionID(ctx context.Context, sessionID string) bool {
+func (a *Agent) ValidateSessionID(ctx context.Context, sessionID, _ string) bool {
 	if strings.TrimSpace(sessionID) == "" || ctx.Err() != nil {
 		return false
 	}

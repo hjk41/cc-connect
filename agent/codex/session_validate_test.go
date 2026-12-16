@@ -40,7 +40,7 @@ func TestValidateSessionID_RequiresMatchingIDAndWorkspace(t *testing.T) {
 			if tc.fileID != "" {
 				writeValidationRollout(t, home, tc.fileID, tc.metaID, cwd, tc.recordType)
 			}
-			if got := a.ValidateSessionID(context.Background(), tc.id); got != tc.want {
+			if got := a.ValidateSessionID(context.Background(), tc.id, ""); got != tc.want {
 				t.Fatalf("ValidateSessionID(%q) = %v, want %v", tc.id, got, tc.want)
 			}
 		})
@@ -55,12 +55,12 @@ func TestValidateSessionID_SymlinkedWorkspace(t *testing.T) {
 	}
 	writeValidationRollout(t, home, "session-id", "session-id", workDir, "session_meta")
 	a := &Agent{workDir: link, codexHome: home}
-	if !a.ValidateSessionID(context.Background(), "session-id") {
+	if !a.ValidateSessionID(context.Background(), "session-id", "") {
 		t.Fatal("symlinked workspace did not match its real directory")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if a.ValidateSessionID(ctx, "session-id") {
+	if a.ValidateSessionID(ctx, "session-id", "") {
 		t.Fatal("cancelled validation should fail")
 	}
 }

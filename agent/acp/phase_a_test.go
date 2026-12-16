@@ -177,11 +177,11 @@ func TestDeleteSessionOnTransport(t *testing.T) {
 
 func TestValidateSessionID(t *testing.T) {
 	a := &Agent{}
-	if a.ValidateSessionID(context.Background(), "") || a.ValidateSessionID(context.Background(), " ") {
+	if a.ValidateSessionID(context.Background(), "", "") || a.ValidateSessionID(context.Background(), " ", "") {
 		t.Fatal("empty id must be false")
 	}
 	a.listUnsupported.Store(true)
-	if !a.ValidateSessionID(context.Background(), "keep-me") {
+	if !a.ValidateSessionID(context.Background(), "keep-me", "") {
 		t.Fatal("unsupported list must not destroy the session")
 	}
 	if !containsSessionID([]core.AgentSessionInfo{{ID: "keep-me"}}, "keep-me") {
@@ -193,7 +193,7 @@ func TestValidateSessionID(t *testing.T) {
 
 	// A probe that cannot even start is a transient failure: keep the id.
 	broken := &Agent{cmd: "acp-binary-does-not-exist-xyz", workDir: t.TempDir()}
-	if !broken.ValidateSessionID(context.Background(), "keep-me") {
+	if !broken.ValidateSessionID(context.Background(), "keep-me", "") {
 		t.Fatal("probe error must return true")
 	}
 }

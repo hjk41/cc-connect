@@ -44,7 +44,7 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
 // by reading that session's on-disk log. A read error other than
 // not-found keeps the id so a transient failure does not drop the
 // conversation.
-func (a *Agent) ValidateSessionID(_ context.Context, sessionID string) bool {
+func (a *Agent) ValidateSessionID(_ context.Context, sessionID, _ string) bool {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" || !safeSessionID(sessionID) {
 		return false

@@ -17,8 +17,9 @@ import (
 )
 
 // prepareCmdForKill puts the child in its own process group so same-group
-// children die with the CLI root. Descendants that call setpgid are handled
-// separately by forceKillCmd's process snapshot.
+// children (such as shell commands the agent moved to the background) die with
+// the CLI root. Descendants that call setpgid are handled separately by
+// forceKillCmd's process snapshot.
 func prepareCmdForKill(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
@@ -29,6 +30,8 @@ func prepareCmdForKill(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
+// signalProcessGroup sends sig to the entire process group rooted at cmd.
+// Returns nil if the group is already gone.
 func signalProcessGroup(cmd *exec.Cmd, sig syscall.Signal) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil

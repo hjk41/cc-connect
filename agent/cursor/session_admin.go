@@ -71,7 +71,7 @@ func (a *Agent) GlobalMemoryFile() string { return "" }
 
 // ValidateSessionID reports whether sessionID is a safe name for a chat
 // that exists under this workspace's Cursor store.
-func (a *Agent) ValidateSessionID(_ context.Context, sessionID string) bool {
+func (a *Agent) ValidateSessionID(_ context.Context, sessionID, _ string) bool {
 	dir, err := a.safeSessionDir(sessionID)
 	if err != nil {
 		return false
