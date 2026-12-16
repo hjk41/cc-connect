@@ -7,11 +7,27 @@ import (
 	"testing"
 )
 
-// writeCwdTranscript creates <home>/.claude/projects/<encodeClaudeProjectKey(cwd)>/<id>.jsonl,
+// setTestClaudeHome points Claude's default config home at a fresh temp dir
+// across both Unix (HOME) and Windows (USERPROFILE), clearing CLAUDE_CONFIG_DIR
+// so host environment variables cannot redirect the lookup.
+func setTestClaudeHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	return home
+}
+
+// writeCwdTranscript creates <home>/.claude/projects/<encodeClaudeProjectKey(absCwd)>/<id>.jsonl,
 // mirroring where Claude Code writes a session's transcript for a given cwd.
 func writeCwdTranscript(t *testing.T, home, cwd, sessionID string) {
 	t.Helper()
-	dir := filepath.Join(home, ".claude", "projects", encodeClaudeProjectKey(cwd))
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		t.Fatalf("abs %s: %v", cwd, err)
+	}
+	dir := filepath.Join(home, ".claude", "projects", encodeClaudeProjectKey(absCwd))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", dir, err)
 	}
@@ -24,10 +40,9 @@ func writeCwdTranscript(t *testing.T, home, cwd, sessionID string) {
 // the transcript under the cwd's project dir even though it is a subdirectory of
 // work_dir that findProjectDir(work_dir) would never construct — the resume bug.
 func TestValidateSessionID_UsesStoredCwd(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	const workDir = "/workspace"
-	const cwd = "/workspace/.sessions/abc123/owner-repo"
+	home := setTestClaudeHome(t)
+	workDir := filepath.Join(t.TempDir(), "workspace")
+	cwd := filepath.Join(workDir, ".sessions", "abc123", "owner-repo")
 	const id = "sess-uses-cwd"
 	writeCwdTranscript(t, home, cwd, id)
 
@@ -45,9 +60,8 @@ func TestValidateSessionID_UsesStoredCwd(t *testing.T) {
 // TestValidateSessionID_EmptyCwdFallsBackToWorkDir: records with no captured cwd
 // still validate against work_dir (backward compatibility — R4).
 func TestValidateSessionID_EmptyCwdFallsBackToWorkDir(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	const workDir = "/workspace"
+	home := setTestClaudeHome(t)
+	workDir := filepath.Join(t.TempDir(), "workspace")
 	const id = "sess-fallback"
 	writeCwdTranscript(t, home, workDir, id)
 
@@ -64,10 +78,10 @@ func TestValidateSessionID_EmptyCwdFallsBackToWorkDir(t *testing.T) {
 // within B's work_dir it is not trusted; validation falls back to B's work_dir,
 // where A's transcript does not exist -> reject. The guard holds.
 func TestValidateSessionID_CrossProjectSharedRow(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	const projectA = "/work/projectA"
-	const projectB = "/work/projectB"
+	home := setTestClaudeHome(t)
+	root := t.TempDir()
+	projectA := filepath.Join(root, "work", "projectA")
+	projectB := filepath.Join(root, "work", "projectB")
 	const id = "sess-shared-row"
 	writeCwdTranscript(t, home, projectA, id) // transcript only under project A
 
@@ -81,10 +95,10 @@ func TestValidateSessionID_CrossProjectSharedRow(t *testing.T) {
 // agent's work_dir is not trusted for locating the transcript (it cannot be told
 // apart from a leaked foreign cwd, #599), so validation falls back to work_dir.
 func TestValidateSessionID_CwdOutsideWorkDirNotTrusted(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	const workDir = "/workspace"
-	const outside = "/somewhere/else"
+	home := setTestClaudeHome(t)
+	root := t.TempDir()
+	workDir := filepath.Join(root, "workspace")
+	outside := filepath.Join(root, "somewhere", "else")
 	const id = "sess-outside"
 	writeCwdTranscript(t, home, outside, id) // transcript only under the outside cwd
 
@@ -102,11 +116,11 @@ func TestValidateSessionID_CwdOutsideWorkDirNotTrusted(t *testing.T) {
 // cleared a perfectly healthy session as a #599 cross-project leak; it must
 // instead accept the transcript found at any ancestor up to work_dir.
 func TestValidateSessionID_SubdirCwdFindsTranscriptInAncestor(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	const workDir = "/work/project"
-	const subdir = workDir + "/subdir"
-	const deeper = subdir + "/internal/router"
+	home := setTestClaudeHome(t)
+	root := t.TempDir()
+	workDir := filepath.Join(root, "work", "project")
+	subdir := filepath.Join(workDir, "subdir")
+	deeper := filepath.Join(subdir, "internal", "router")
 	const id = "sess-moved-cwd"
 	writeCwdTranscript(t, home, workDir, id) // transcript stays where the process launched
 
