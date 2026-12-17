@@ -209,6 +209,10 @@ func TestAttachmentHandlesRoundTripInboundAndOutbound(t *testing.T) {
 	if len(outbound) != 3 {
 		t.Fatalf("expected 3 outbound frames, got %d", len(outbound))
 	}
+	canonicalAttachDir, err := filepath.EvalSymlinks(attachDir)
+	if err != nil {
+		canonicalAttachDir = attachDir
+	}
 	for idx, wantName := range []string{"report.bin", "diagram.png"} {
 		frame := outbound[idx]
 		if _, hasData := frame["data"]; hasData {
@@ -222,8 +226,8 @@ func TestAttachmentHandlesRoundTripInboundAndOutbound(t *testing.T) {
 			t.Fatalf("frame %d name=%v want %s", idx, handleMap["name"], wantName)
 		}
 		localPath, _ := handleMap["local_path"].(string)
-		if !strings.HasPrefix(localPath, attachDir) {
-			t.Fatalf("outbound local_path %q not inside %q", localPath, attachDir)
+		if !hasPathPrefix(localPath, canonicalAttachDir) && !hasPathPrefix(localPath, attachDir) {
+			t.Fatalf("outbound local_path %q not inside %q", localPath, canonicalAttachDir)
 		}
 		diskBytes, err := os.ReadFile(localPath)
 		if err != nil {
