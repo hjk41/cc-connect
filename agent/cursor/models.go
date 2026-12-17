@@ -92,7 +92,8 @@ func (a *Agent) baseModelLocked() string {
 	if a.modelPinned {
 		return a.model
 	}
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 // launchModel is the id passed to `agent --model` and returned by GetModel.

@@ -130,7 +130,8 @@ func (a *Agent) GetModel() string {
 	if a.modelPinned {
 		return a.model
 	}
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 func (a *Agent) configuredModels() []core.ModelOption {
@@ -221,10 +222,8 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
-	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; !a.modelPinned && m != "" {
-			model = m
-		}
+	if !a.modelPinned && a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
+		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 

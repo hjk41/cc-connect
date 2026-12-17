@@ -17,6 +17,12 @@ func TestSwitchLaunchProcess(t *testing.T) {
 	if os.Getenv("CC_PI_SWITCH_HELPER") != "1" {
 		return
 	}
+	for _, arg := range os.Args {
+		if arg == "--version" {
+			fmt.Println("0.99.0")
+			os.Exit(0)
+		}
+	}
 	data, _ := json.Marshal(os.Args)
 	if err := os.WriteFile(os.Getenv("CC_PI_SWITCH_ARGS"), data, 0600); err != nil {
 		os.Exit(2)
