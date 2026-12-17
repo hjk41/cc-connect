@@ -16,7 +16,7 @@ require (
 	// v1.5.3, the latest tag, still masks with math/rand. Move to the first tag
 	// that contains it (gorilla/websocket#1042 asks for v1.5.4).
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
-	github.com/klauspost/compress v1.18.0
+	github.com/klauspost/compress v1.20.2
 	github.com/larksuite/oapi-sdk-go/v3 v3.12.2
 	github.com/line/line-bot-sdk-go/v8 v8.19.0
 	github.com/mdp/qrterminal/v3 v3.2.1
