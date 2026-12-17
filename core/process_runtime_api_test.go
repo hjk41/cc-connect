@@ -8,18 +8,29 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
 )
 
+func shortTempSocketDir(t *testing.T, prefix string) string {
+	t.Helper()
+	base := ""
+	if runtime.GOOS != "windows" {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, prefix)
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestUpstreamProcessDiagnosticsAndSignalEndpoints(t *testing.T) {
 	dataDir := t.TempDir()
-	sockDir, err := os.MkdirTemp("/tmp", "ccup-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockDir := shortTempSocketDir(t, "ccup-")
 
 	p := &stubPlatformEngine{n: "test"}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
@@ -101,11 +112,7 @@ func TestUpstreamProcessDiagnosticsAndSignalEndpoints(t *testing.T) {
 func TestProcessRuntimeEndpoints_DefaultUnsetDisabled(t *testing.T) {
 	dataDir := t.TempDir()
 	canonDir := canonicalDataDir(dataDir)
-	sockDir, err := os.MkdirTemp("/tmp", "ccup-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockDir := shortTempSocketDir(t, "ccup-")
 
 	child := testLongSleepCmd(t)
 	childStart, ok := ledgerProcStartTime(child.Process.Pid)

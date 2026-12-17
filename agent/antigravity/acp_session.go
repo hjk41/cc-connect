@@ -180,10 +180,6 @@ func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs 
 	return newAgyACPSessionWithPool(ctx, defaultAgyACPPool, command, extraArgs, workDir, model, effort, mode, resumeID, env, nil, false, timeout, window, allowedTools, promptPrefix, systemPrompt, onCapabilities)
 }
 
-func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, standby *agyACPStandbyPool) (*agyACPSession, error) {
-	return newAgyACPSessionWithStandbyOptions(ctx, command, extraArgs, workDir, model, effort, mode, resumeID, env, timeout, window, standby, nil, "", "", nil)
-}
-
 func newAgyACPSessionWithStandbyOptions(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, standby *agyACPStandbyPool, allowedTools []string, promptPrefix, systemPrompt string, onCapabilities func(thoughtLevels []string)) (*agyACPSession, error) {
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {

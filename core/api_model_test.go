@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -484,11 +483,7 @@ func TestHandleModel_RequestValidationAndUnixSocket(t *testing.T) {
 	ag := &apiModelTestAgent{model: "model-a"}
 	e := NewEngine("proj", ag, []Platform{p}, "", LangEnglish)
 
-	dir, err := os.MkdirTemp("/tmp", "ccmodel")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := shortTempSocketDir(t, "ccmodel")
 
 	srv, err := NewAPIServer(dir)
 	if err != nil {

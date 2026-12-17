@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -182,30 +183,47 @@ func validateRelSegments(raw string) ([]string, error) {
 	return out, nil
 }
 
+func hasPathPrefix(path, root string) bool {
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	if runtime.GOOS == "windows" {
+		return len(path) >= len(prefix) && strings.EqualFold(path[:len(prefix)], prefix)
+	}
+	return strings.HasPrefix(path, prefix)
+}
+
 func resolveHandleSegments(absRoot, canonicalRoot, localPath, attachmentID string) ([]string, error) {
 	if !validAttachmentID(attachmentID) {
 		return nil, fmt.Errorf("cloud_web: invalid attachment_id")
 	}
-	if localPath == "" || strings.ContainsRune(localPath, '\x00') || strings.ContainsRune(localPath, '\\') {
+	if localPath == "" || strings.ContainsRune(localPath, '\x00') {
 		return nil, fmt.Errorf("cloud_web: invalid attachment local_path")
 	}
-	for _, seg := range strings.Split(localPath, "/") {
+	isAbs := filepath.IsAbs(localPath)
+	// Reject backslashes on non-Windows and in relative wire paths; native
+	// Windows absolute paths use '\' as the OS separator.
+	if strings.ContainsRune(localPath, '\\') && (filepath.Separator != '\\' || !isAbs) {
+		return nil, fmt.Errorf("cloud_web: invalid attachment local_path")
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(localPath), "/") {
 		if seg == ".." || seg == "." {
 			return nil, fmt.Errorf("cloud_web: path traversal segment in local_path")
 		}
 	}
 
 	var rel string
-	if filepath.IsAbs(localPath) {
+	if isAbs {
 		cleaned := filepath.Clean(localPath)
 		switch {
-		case strings.HasPrefix(cleaned, canonicalRoot+string(filepath.Separator)):
+		case hasPathPrefix(cleaned, canonicalRoot):
 			r, err := filepath.Rel(canonicalRoot, cleaned)
 			if err != nil {
 				return nil, fmt.Errorf("cloud_web: rel attachment path: %w", err)
 			}
 			rel = filepath.ToSlash(r)
-		case strings.HasPrefix(cleaned, absRoot+string(filepath.Separator)):
+		case hasPathPrefix(cleaned, absRoot):
 			r, err := filepath.Rel(absRoot, cleaned)
 			if err != nil {
 				return nil, fmt.Errorf("cloud_web: rel attachment path: %w", err)
