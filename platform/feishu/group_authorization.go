@@ -12,11 +12,15 @@ import (
 // context, never from action values or message content. The existing mention
 // and allow_chat filters still apply independently.
 func (p *Platform) isSenderAllowed(userID, groupChatID string) bool {
-	allowFrom, allowGroupMembers := p.AccessLists()
 	if userID == "" {
 		return false
 	}
-	if core.AllowList(allowFrom, userID) {
+	allowFrom, allowGroupMembers := p.AccessLists()
+	effectiveAllowFrom := allowFrom
+	if groupChatID != "" {
+		effectiveAllowFrom = p.allowFromForChat(groupChatID)
+	}
+	if core.AllowList(effectiveAllowFrom, userID) {
 		return true
 	}
 	if groupChatID == "" {

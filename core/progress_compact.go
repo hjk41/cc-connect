@@ -470,6 +470,17 @@ func (w *compactProgressWriter) AppendEvent(kind ProgressCardEntryKind, text str
 	}, fallback)
 }
 
+// accepting reports whether AppendStructured can take an item: the platform
+// has an in-place progress message and it has not been finalized.
+func (w *compactProgressWriter) accepting() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.enabled && !w.finalized
+}
+
 // AppendStructured appends one structured progress event and updates the in-place message.
 // It returns false only when the writer is disabled (legacy style, or the platform
 // cannot edit messages). Transient card failures stay inside the writer.

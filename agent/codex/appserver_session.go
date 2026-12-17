@@ -234,6 +234,12 @@ type appServerSession struct {
 	wg        sync.WaitGroup
 	readDone  chan struct{} // drain stdout before cmd.Wait closes its pipe
 
+	cardPreviews bool
+	// Only the notification reader mutates this per-item preview.
+	previewItem string
+	previewText strings.Builder
+	previewLast time.Time
+
 	stateMu            sync.Mutex
 	pendingMsgs        []string
 	pendingAttachments []string
@@ -290,6 +296,7 @@ func newAppServerSession(
 	sessionCtx, cancel := context.WithCancel(ctx)
 	s := &appServerSession{
 		allowedTools:            append([]string(nil), allowedTools...),
+		cardPreviews:            core.CardPreviewsEnabled(ctx),
 		cliBin:                  cliBin,
 		cliExtraArgs:            append([]string(nil), cliExtraArgs...),
 		url:                     url,
@@ -422,6 +429,20 @@ func (s *appServerSession) connect() error {
 	return nil
 }
 
+func (s *appServerSession) optOutNotificationMethods() []string {
+	skip := []string{
+		"command/exec/outputDelta",
+		"item/plan/delta",
+		"item/fileChange/outputDelta",
+		"item/reasoning/summaryTextDelta",
+		"item/reasoning/textDelta",
+	}
+	if !s.cardPreviews {
+		skip = append(skip, "item/agentMessage/delta")
+	}
+	return skip
+}
+
 func (s *appServerSession) initialize() error {
 	params := map[string]any{
 		"clientInfo": map[string]any{
@@ -430,15 +451,8 @@ func (s *appServerSession) initialize() error {
 			"version": "0.1.0",
 		},
 		"capabilities": map[string]any{
-			"experimentalApi": true,
-			"optOutNotificationMethods": []string{
-				"command/exec/outputDelta",
-				"item/agentMessage/delta",
-				"item/plan/delta",
-				"item/fileChange/outputDelta",
-				"item/reasoning/summaryTextDelta",
-				"item/reasoning/textDelta",
-			},
+			"experimentalApi":           true,
+			"optOutNotificationMethods": s.optOutNotificationMethods(),
 		},
 	}
 
@@ -1442,6 +1456,41 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 	}
 }
 
+// Preview snapshots are never appended to history. The completed item remains
+// authoritative, including any corrections or interrupted response handling.
+func (s *appServerSession) resetCardPreview() {
+	s.previewItem = ""
+	s.previewText.Reset()
+	s.previewLast = time.Time{}
+}
+
+func (s *appServerSession) previewDelta(raw json.RawMessage) {
+	var n struct {
+		ThreadID string `json:"threadId"`
+		TurnID   string `json:"turnId"`
+		ItemID   string `json:"itemId"`
+		Delta    string `json:"delta"`
+	}
+	if s.previewItem == "" || json.Unmarshal(raw, &n) != nil || n.ItemID != s.previewItem ||
+		n.ThreadID == "" || n.ThreadID != s.CurrentSessionID() || n.Delta == "" {
+		return
+	}
+	s.stateMu.Lock()
+	active := s.currentTurn != "" && s.currentTurn == n.TurnID
+	s.stateMu.Unlock()
+	if !active {
+		return
+	}
+	s.previewText.WriteString(n.Delta)
+	// Bound snapshot work on the engine even when tokens arrive in bursts.
+	// Leave queue space for canonical items if a platform write stalls.
+	if time.Since(s.previewLast) < 100*time.Millisecond || len(s.events) >= cap(s.events)/2 {
+		return
+	}
+	s.previewLast = time.Now()
+	s.emit(core.Event{Type: core.EventCardPreview, Content: s.previewText.String()})
+}
+
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
 	var scope struct {
 		ThreadID string `json:"threadId"`
@@ -1463,12 +1512,24 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 	case "turn/started":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsThreadNotification(method, notif.ThreadID) {
+			s.resetCardPreview()
 			s.beginTurn(notif.Turn.ID)
 		}
 
+	case "item/agentMessage/delta":
+		s.previewDelta(paramsRaw)
+
 	case "item/started":
 		var notif itemNotification
-		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.matchesCurrentTurn(notif.TurnID) {
+		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsThreadNotification(method, notif.ThreadID) && s.matchesCurrentTurn(notif.TurnID) {
+			if notif.Item["type"] == "agentMessage" && s.cardPreviews {
+				s.resetCardPreview()
+				phase, _ := notif.Item["phase"].(string)
+				answer := phase == "final_answer" || phase == "partial_answer" || phase == ""
+				if answer && notif.Item["delivery"] != "async" && notif.Item["moderation"] == nil {
+					s.previewItem, _ = notif.Item["id"].(string)
+				}
+			}
 			s.handleItemStarted(notif.Item)
 		}
 
@@ -1487,7 +1548,10 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 				if notif.ThreadID == s.CurrentSessionID() {
 					s.handleItemCompleted(notif.Item)
 				}
-			} else if s.matchesCurrentTurn(notif.TurnID) {
+			} else if s.acceptsThreadNotification(method, notif.ThreadID) && s.matchesCurrentTurn(notif.TurnID) {
+				if notif.Item["id"] == s.previewItem {
+					s.resetCardPreview()
+				}
 				s.handleItemCompleted(notif.Item)
 			}
 		}
@@ -1495,6 +1559,7 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 	case "turn/completed":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.Turn.ID) {
+			s.resetCardPreview()
 			if strings.EqualFold(strings.TrimSpace(notif.Turn.Status), "failed") || notif.Turn.Error != nil {
 				errMsg := ""
 				if notif.Turn.Error != nil {

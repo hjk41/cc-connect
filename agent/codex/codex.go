@@ -327,13 +327,18 @@ func (a *Agent) SetModel(model string) {
 	slog.Info("codex: model changed", "model", model)
 }
 
-func (a *Agent) GetModel() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+func (a *Agent) effectiveModelLocked() string {
 	if a.modelPinned {
 		return a.model
 	}
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
+}
+
+func (a *Agent) GetModel() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.effectiveModelLocked()
 }
 
 func (a *Agent) SetReasoningEffort(effort string) {
@@ -346,13 +351,15 @@ func (a *Agent) SetReasoningEffort(effort string) {
 func (a *Agent) GetReasoningEffort() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
+	model := a.effectiveModelLocked()
+	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
 }
 
 func (a *Agent) AvailableReasoningEfforts() []string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if levels := core.MiniMaxM4ReasoningEfforts(a.providers, a.activeIdx, a.model); levels != nil {
+	model := a.effectiveModelLocked()
+	if levels := core.MiniMaxM4ReasoningEfforts(a.providers, a.activeIdx, model); levels != nil {
 		return levels
 	}
 	return []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
@@ -665,8 +672,8 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	a.mu.Lock()
 	allowedTools := append([]string(nil), a.allowedTools...)
 	mode := a.mode
-	model := a.model
-	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
+	model := a.effectiveModelLocked()
+	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
 	backend := a.backend
 	appServerURL := a.appServerURL
 	permissionProfile := a.permissionProfile
@@ -689,9 +696,6 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	var baseURL string
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; !a.modelPinned && m != "" {
-			model = m
-		}
 		baseURL = a.providers[a.activeIdx].BaseURL
 	}
 	provName, provAPIKey, provWireAPI, provHeaders := a.activeProviderCodexConfig()

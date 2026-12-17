@@ -481,6 +481,7 @@ type Message struct {
 type EventType string
 
 const (
+	EventCardPreview       EventType = "card_preview"       // transient answer snapshot, never part of history
 	EventText              EventType = "text"               // intermediate or final text
 	EventHookRejected      EventType = "hook_rejected"      // Stop hook rejected prior assistant text
 	EventToolUse           EventType = "tool_use"           // tool invocation info
@@ -535,10 +536,21 @@ const (
 	ResultStatusError   ResultStatus = "error"
 )
 
+// ResumeFailure may accompany EventError only when the agent knows that
+// restoring a saved thread failed before the prompt could run. RetryFresh
+// starts that same prepared prompt on a new thread, using the same event
+// stream and cancellation scope. Only the active turn owner may call it.
+type ResumeFailure struct {
+	SessionID  string
+	RetryFresh func() error
+}
+
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
 	Type         EventType
 	Content      string
+	PartID       string         // stable agent text-part ID, used to suppress replayed completed parts
+	TextPhase    string         // optional text boundary, e.g. "commentary" or "final_answer"
 	ToolName     string         // populated for EventToolUse, EventPermissionRequest
 	ToolInput    string         // human-readable summary of tool input
 	ToolInputRaw map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
@@ -552,13 +564,14 @@ type Event struct {
 	// Partial, for EventToolResult, means Content/ToolResult is a non-final
 	// snapshot of the tool output so far. A later EventToolResult with the same
 	// ToolCallID supersedes it. Agents that only emit final results leave it false.
-	Partial      bool
-	SessionID    string         // agent-managed session ID for conversation continuity
-	RequestID    string         // unique request ID for EventPermissionRequest
-	Questions    []UserQuestion // populated when ToolName == "AskUserQuestion"
-	Done         bool
-	ResultStatus ResultStatus // terminal evidence; absent is unknown, not success
-	Error        error
+	Partial       bool
+	SessionID     string         // agent-managed session ID for conversation continuity
+	RequestID     string         // unique request ID for EventPermissionRequest
+	Questions     []UserQuestion // populated when ToolName == "AskUserQuestion"
+	Done          bool
+	ResultStatus  ResultStatus // terminal evidence; absent is unknown, not success
+	Error         error
+	ResumeFailure *ResumeFailure `json:"-"`
 	// Delta, for EventThinking, means Content is an incremental fragment of one
 	// streaming thinking block. Consecutive Delta thinking events are concatenated
 	// verbatim (no separator). Agents that emit whole blocks leave it false.
@@ -579,11 +592,17 @@ type Event struct {
 	AttachmentPaths []string
 }
 
+const (
+	TextPhaseCommentary  = "commentary"
+	TextPhaseFinalAnswer = "final_answer"
+)
+
 // HistoryEntry is one turn in a conversation.
 type HistoryEntry struct {
-	Role      string    `json:"role"` // "user" or "assistant"
-	Content   string    `json:"content"`
-	Timestamp time.Time `json:"timestamp"`
+	Role          string    `json:"role"` // "user" or "assistant"
+	Content       string    `json:"content"`
+	Timestamp     time.Time `json:"timestamp"`
+	PlatformMsgID string    `json:"platform_msg_id,omitempty"`
 }
 
 // AgentSessionInfo describes one session as reported by the agent backend.

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,9 @@ type Agent struct {
 	language          string
 	appendPrompt      string
 	thoughtLevels     []string
+	warmStandby       bool
+	warmStandbyTTL    time.Duration
+	standby           *agyACPStandbyPool
 	mu                sync.RWMutex
 	activeACP         atomic.Pointer[agyACPSession]
 	acpSupportMu      sync.Mutex
@@ -95,6 +99,16 @@ func New(opts map[string]any) (core.Agent, error) {
 		timeout = time.Duration(timeoutMins) * time.Minute
 	}
 
+	warmStandby, err := parseWarmStandbyOption(opts)
+	if err != nil {
+		return nil, err
+	}
+	warmStandbyTTL := parseWarmStandbyTTL(opts["agy_warm_standby_ttl_secs"])
+	var standby *agyACPStandbyPool
+	if warmStandby {
+		standby = newAgyACPStandbyPool(warmStandbyTTL)
+	}
+
 	if _, err := exec.LookPath(cmd); err != nil {
 		return nil, fmt.Errorf("antigravity: %q CLI not found in PATH, install from: https://antigravity.google/docs/cli-overview", cmd)
 	}
@@ -113,23 +127,78 @@ func New(opts map[string]any) (core.Agent, error) {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	a := &Agent{
-		workDir:      workDir,
-		model:        model,
-		effort:       normalizeEffort(effort),
-		mode:         mode,
-		cmd:          cmd,
-		cliExtraArgs: extraArgs,
-		configEnv:    core.ParseConfigEnv(opts),
-		allowedTools: allowedTools,
-		language:     strings.TrimSpace(language),
-		appendPrompt: strings.TrimSpace(appendPrompt),
-		timeout:      timeout,
-		activeIdx:    -1,
-		bgCtx:        bgCtx,
-		bgCancel:     bgCancel,
+		workDir:        workDir,
+		model:          model,
+		effort:         normalizeEffort(effort),
+		mode:           mode,
+		cmd:            cmd,
+		cliExtraArgs:   extraArgs,
+		configEnv:      core.ParseConfigEnv(opts),
+		allowedTools:   allowedTools,
+		language:       strings.TrimSpace(language),
+		appendPrompt:   strings.TrimSpace(appendPrompt),
+		timeout:        timeout,
+		activeIdx:      -1,
+		warmStandby:    warmStandby,
+		warmStandbyTTL: warmStandbyTTL,
+		standby:        standby,
+		bgCtx:          bgCtx,
+		bgCancel:       bgCancel,
 	}
 	a.refreshCLIModels()
 	return a, nil
+}
+
+func parseWarmStandbyOption(opts map[string]any) (bool, error) {
+	raw, ok := opts["agy_warm_standby"]
+	if !ok || raw == nil {
+		return false, nil
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v, nil
+	case string:
+		enabled, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return false, fmt.Errorf("antigravity: agy_warm_standby must be a boolean")
+		}
+		return enabled, nil
+	default:
+		return false, fmt.Errorf("antigravity: agy_warm_standby must be a boolean")
+	}
+}
+
+func parseWarmStandbyTTL(raw any) time.Duration {
+	if raw == nil {
+		return defaultAgyWarmStandbyTTL
+	}
+	var secs int64
+	ok := true
+	switch v := raw.(type) {
+	case int:
+		secs = int64(v)
+	case int64:
+		secs = v
+	case float64:
+		secs = int64(v)
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		secs, ok = n, err == nil
+	default:
+		ok = false
+	}
+	if !ok || secs <= 0 {
+		slog.Warn("antigravity: invalid agy_warm_standby_ttl_secs, using default",
+			"value_type", fmt.Sprintf("%T", raw), "default_secs", int(defaultAgyWarmStandbyTTL/time.Second))
+		return defaultAgyWarmStandbyTTL
+	}
+	ttl := time.Duration(secs) * time.Second
+	if ttl < minAgyWarmStandbyTTL {
+		ttl = minAgyWarmStandbyTTL
+	} else if ttl > maxAgyWarmStandbyTTL {
+		ttl = maxAgyWarmStandbyTTL
+	}
+	return ttl
 }
 
 func normalizeMode(raw string) string {
@@ -146,6 +215,27 @@ func normalizeMode(raw string) string {
 }
 
 func (a *Agent) Name() string { return "antigravity" }
+
+var _ core.WarmStandbyProvider = (*Agent)(nil)
+
+func (a *Agent) WarmStandbyStats() core.WarmStandbyStats {
+	a.mu.RLock()
+	standby := a.standby
+	a.mu.RUnlock()
+	if standby == nil {
+		return core.WarmStandbyStats{Enabled: false}
+	}
+	return standby.stats()
+}
+
+func (a *Agent) DrainWarmStandby() {
+	a.mu.RLock()
+	standby := a.standby
+	a.mu.RUnlock()
+	if standby != nil {
+		standby.drain()
+	}
+}
 
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
@@ -178,7 +268,7 @@ func (a *Agent) SetModel(model string) {
 // configured value is not reported either.
 func (a *Agent) GetModel() string {
 	a.mu.RLock()
-	model := core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
 	a.mu.RUnlock()
 	if strings.TrimSpace(model) != "" && a.activeACP.Load() == nil && !a.capabilities().model {
 		return ""
@@ -356,6 +446,7 @@ func (a *Agent) SetSessionEnv(env []string) {
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	a.mu.Lock()
+	standby := a.standby
 	model := a.model
 	effort := a.effort
 	mode := a.mode
@@ -372,9 +463,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv := append([]string(nil), keyEnv...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; m != "" {
-			model = m
-		}
+		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 
@@ -386,7 +475,13 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		}
 		ccProject, ccSessionKey := extractSessionEnvValues(extraEnv)
 		sysPrompt := buildAntigravitySystemPromptWithSession(lang, promptPrefix, appendPrompt, ccProject, ccSessionKey)
-		sess, err := newAgyACPSessionWithPool(ctx, a.processPool(), cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, keyEnv, true, timeout, 0, allowedTools, promptPrefix, sysPrompt, onCaps)
+		var sess *agyACPSession
+		var err error
+		if standby != nil {
+			sess, err = newAgyACPSessionWithStandbyOptions(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, standby, allowedTools, promptPrefix, sysPrompt, onCaps)
+		} else {
+			sess, err = newAgyACPSessionWithPool(ctx, a.processPool(), cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, keyEnv, true, timeout, 0, allowedTools, promptPrefix, sysPrompt, onCaps)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -459,6 +554,12 @@ func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
 func (a *Agent) Stop() error {
 	if a.bgCancel != nil {
 		a.bgCancel()
+	}
+	a.mu.RLock()
+	standby := a.standby
+	a.mu.RUnlock()
+	if standby != nil {
+		standby.close()
 	}
 	return nil
 }

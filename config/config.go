@@ -205,6 +205,13 @@ const (
 	DisplayModeQuiet   = "quiet"   // hide thinking/tool, all text appends to one card
 )
 
+// Narration values: where text an agent writes before a tool call or a
+// thinking block goes.
+const (
+	NarrationMessage  = "message"  // messages of their own (default)
+	NarrationProgress = "progress" // the turn's progress card; only the answer is a message
+)
+
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
 	Mode             *string `toml:"mode"`              // "full" (default), "compact", or "quiet"
@@ -213,13 +220,14 @@ type DisplayConfig struct {
 	ThinkingMaxLen   *int    `toml:"thinking_max_len"`  // max chars for thinking messages; 0 = no truncation; default 300
 	// ProgressUpdateIntervalMs is the minimum gap between progress-card edits.
 	// Default 1000. 0 disables the core throttle; a platform's own limit still applies when longer.
-	ProgressUpdateIntervalMs *int  `toml:"progress_update_interval_ms"`
-	ToolMaxLen               *int  `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
-	ToolMessages             *bool `toml:"tool_messages"`          // whether tool progress messages are shown; default true
-	HistoryMaxLen            *int  `toml:"history_max_len"`        // max chars per /history entry; 0 = no truncation; default 1000
-	ShowContextIndicator     *bool `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
-	ReplyFooter              *bool `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
-	HideAgentFooter          *bool `toml:"hide_agent_footer"`      // strip agent-emitted model/token footer lines; default false
+	ProgressUpdateIntervalMs *int    `toml:"progress_update_interval_ms"`
+	ToolMaxLen               *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
+	ToolMessages             *bool   `toml:"tool_messages"`          // whether tool progress messages are shown; default true
+	Narration                *string `toml:"narration"`              // "message" (default) or "progress"
+	HistoryMaxLen            *int    `toml:"history_max_len"`        // max chars per /history entry; 0 = no truncation; default 1000
+	ShowContextIndicator     *bool   `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
+	ReplyFooter              *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
+	HideAgentFooter          *bool   `toml:"hide_agent_footer"`      // strip agent-emitted model/token footer lines; default false
 }
 
 // StreamPreviewConfig controls real-time streaming preview in IM.
@@ -910,6 +918,22 @@ func projectQuietEffective(cfg *Config, proj *ProjectConfig) bool {
 	return false
 }
 
+// EffectiveNarration resolves [display] narration: project, then global,
+// then "message". Values are matched case-insensitively, like card_mode.
+func EffectiveNarration(cfg *Config, proj *ProjectConfig) string {
+	if proj != nil && proj.Display != nil && proj.Display.Narration != nil {
+		return normalizeNarration(*proj.Display.Narration)
+	}
+	if cfg.Display.Narration != nil {
+		return normalizeNarration(*cfg.Display.Narration)
+	}
+	return NarrationMessage
+}
+
+func normalizeNarration(v string) string {
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
 // EffectiveDisplay resolves the per-project [projects.display] override on top
 // of the global [display] block, falling back to built-in defaults.
 //
@@ -1220,6 +1244,13 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	if display.HistoryMaxLen != nil && *display.HistoryMaxLen < 0 {
 		return fmt.Errorf("config: %s.history_max_len must be >= 0", prefix)
 	}
+	if display.Narration != nil {
+		switch normalizeNarration(*display.Narration) {
+		case NarrationMessage, NarrationProgress:
+		default:
+			return fmt.Errorf("config: %s.narration must be \"message\" or \"progress\"", prefix)
+		}
+	}
 	return nil
 }
 
@@ -1230,9 +1261,10 @@ var supportedReferenceAgents = map[string]struct{}{
 }
 
 var supportedReferencePlatforms = map[string]struct{}{
-	"all":    {},
-	"feishu": {},
-	"weixin": {},
+	"all":       {},
+	"feishu":    {},
+	"weixin":    {},
+	"cloud_web": {},
 }
 
 var supportedReferenceDisplayPaths = map[string]struct{}{

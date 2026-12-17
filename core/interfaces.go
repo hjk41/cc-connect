@@ -67,6 +67,12 @@ type StrictInboundStageResetter interface {
 	ClearStrictInboundStage(sessionKey, actorID string)
 }
 
+// CommentaryFlushPlatform opts a platform into receiving completed commentary
+// parts as independent messages during the current agent turn.
+type CommentaryFlushPlatform interface {
+	SupportsCommentaryFlush() bool
+}
+
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
@@ -453,6 +459,11 @@ type Agent interface {
 	// ListSessions returns sessions known to the agent backend.
 	ListSessions(ctx context.Context) ([]AgentSessionInfo, error)
 	Stop() error
+}
+
+type UserFacingError interface {
+	error
+	UserMessage() string
 }
 
 // AgentSession represents a running interactive agent session with a persistent process.
@@ -879,6 +890,22 @@ type StreamingCardPlatform interface {
 	CreateStreamingCard(ctx context.Context, replyCtx any) (StreamingCard, error)
 }
 
+// CardPreviewPlatform opts into transient answer snapshots from agents that
+// can stream an answer before they know its final text.
+type CardPreviewPlatform interface {
+	StreamingCardPlatform
+	WantsCardPreviews() bool
+}
+
+type cardPreviewKey struct{}
+
+// CardPreviewsEnabled reports whether the current interactive session can
+// display EventCardPreview snapshots. Other sessions keep their normal stream.
+func CardPreviewsEnabled(ctx context.Context) bool {
+	enabled, _ := ctx.Value(cardPreviewKey{}).(bool)
+	return enabled
+}
+
 // CardStatus represents the visual status of a card header.
 type CardStatus string
 
@@ -893,4 +920,21 @@ const (
 // updating the visual status of a preview card header.
 type PreviewStatusUpdater interface {
 	SetPreviewStatus(previewHandle any, status CardStatus)
+}
+
+// WarmStandbyStats summarizes an agent's per-agent warm-standby process pool.
+type WarmStandbyStats struct {
+	Enabled          bool
+	PoolKey          string
+	StandbyProcesses int
+	StandbyPID       int
+	Hits             uint64
+	Misses           uint64
+}
+
+// WarmStandbyProvider is optionally implemented by Agents that maintain a
+// bounded pre-warmed standby process pool (e.g. Antigravity ACP).
+type WarmStandbyProvider interface {
+	WarmStandbyStats() WarmStandbyStats
+	DrainWarmStandby()
 }

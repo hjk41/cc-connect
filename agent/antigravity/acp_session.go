@@ -51,8 +51,20 @@ type agyACPReply struct {
 }
 
 type agyACPPrompt struct {
-	// Resolve the send only from this prompt's own reply, never from a predecessor.
+	// Resolve the send from this prompt's own reply, or once it becomes the
+	// sole pending prompt after a predecessor finishes (`turnTerminalPending`
+	// and `len(prompts) == 1`) and emits qualifying turn activity
+	// (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, non-empty
+	// `plan`, or matching-session `permissionACP`), never from predecessor or
+	// session-scoped updates (`usage_update`, `tool_call_update`).
 	handover chan error
+}
+
+func resolveACPPromptHandover(p *agyACPPrompt, err error) {
+	if p.handover != nil {
+		p.handover <- err
+		p.handover = nil
+	}
 }
 
 type agyACPRPCError struct {
@@ -71,6 +83,7 @@ var (
 	// Explicit timeout_mins still enforces a hard wall-clock cap.
 	agyACPDefaultTurnTimeout = 2 * time.Hour
 	agyACPSettlementTimeout  = 45 * time.Second
+	agyACPIdleFlushDelay     = 1500 * time.Millisecond
 )
 
 type agyACPPermission struct {
@@ -127,12 +140,36 @@ type agyACPSession struct {
 	turnError             error
 	turnTimer             *time.Timer
 	turnSequence          uint64
+	turnCancelledSeq      uint64
 	turnDeadline          time.Time
 	turnSettling          bool
+	turnTerminalPending   bool
 	usageIncomplete       bool
 	contextPrompt         int64
 	reportedContextWindow int
 	turnContextUsed       int
+	idleFlushDelay        time.Duration
+	idleTimer             *time.Timer
+	idleTimerGen          uint64
+	idleActive            bool
+	idleTools             map[string]struct{}
+	idleAnonymousTools    int
+	idleContextStop       func() bool
+	standby               *agyACPStandbyPool
+	standbySpec           agyACPStandbySpec
+	procCancel            context.CancelFunc
+	supportsClose         bool
+}
+
+func buildAgyACPArgs(extraArgs []string, mode string) []string {
+	args := append(append([]string{}, extraArgs...), "acp")
+	switch mode {
+	case "yolo":
+		args = append(args, "--dangerously-skip-permissions")
+	case "plan":
+		args = append(args, "--sandbox")
+	}
+	return args
 }
 
 func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
@@ -141,6 +178,93 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 
 func newAgyACPSessionWithOptions(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, allowedTools []string, promptPrefix, systemPrompt string, onCapabilities func(thoughtLevels []string)) (*agyACPSession, error) {
 	return newAgyACPSessionWithPool(ctx, defaultAgyACPPool, command, extraArgs, workDir, model, effort, mode, resumeID, env, nil, false, timeout, window, allowedTools, promptPrefix, systemPrompt, onCapabilities)
+}
+
+func newAgyACPSessionWithStandbyOptions(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, standby *agyACPStandbyPool, allowedTools []string, promptPrefix, systemPrompt string, onCapabilities func(thoughtLevels []string)) (*agyACPSession, error) {
+	absDir, err := filepath.Abs(workDir)
+	if err != nil {
+		return nil, err
+	}
+	args := buildAgyACPArgs(extraArgs, mode)
+	s := &agyACPSession{
+		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
+		effort:             effort,
+		ctxWindowOverride:  window,
+		allowedTools:       append([]string(nil), allowedTools...),
+		promptPrefix:       strings.TrimSpace(promptPrefix),
+		systemPrompt:       strings.TrimSpace(systemPrompt),
+		waiters:            make(map[string]chan agyACPReply),
+		prompts:            make(map[string]*agyACPPrompt),
+		permissions:        make(map[string]agyACPPermission),
+		elicitations:       make(map[string]*agyElicitationState),
+		modelDisplayNames:  make(map[string]string),
+		currentMode:        mode,
+		onCapabilities:     onCapabilities,
+		idleTools:          make(map[string]struct{}),
+		standby:            standby,
+	}
+	if standby != nil {
+		s.standbySpec = buildAgyACPStandbySpec(command, args, absDir, env)
+		if slot := standby.claim(s.standbySpec); slot != nil {
+			if lines, ok := slot.attach(); ok {
+				s.cmd = slot.cmd
+				s.stdin = slot.stdin
+				s.nextID = slot.nextID
+				stopWatch := context.AfterFunc(s.ctx, slot.terminate)
+				s.procCancel = func() {
+					stopWatch()
+					slot.terminate()
+				}
+				s.supportsClose = slot.supportsClose
+				s.wg.Add(1)
+				go s.readACPClaimed(slot, lines)
+				if err := s.initializeACPSession(resumeID, true); err != nil {
+					_ = s.Close()
+					return nil, err
+				}
+				s.stateMu.Lock()
+				s.ready = true
+				s.stateMu.Unlock()
+				s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
+				return s, nil
+			}
+			slot.stop()
+		}
+	}
+
+	cmd := exec.CommandContext(s.ctx, command, args...)
+	cmd.Dir = absDir
+	cmd.Env = core.MergeEnv(os.Environ(), env)
+	cmd.WaitDelay = time.Second
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		s.cancel()
+		return nil, err
+	}
+	s.stdin = stdin
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		s.cancel()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		s.cancel()
+		return nil, fmt.Errorf("antigravity ACP start: %w", err)
+	}
+	s.cmd = cmd
+	s.wg.Add(1)
+	go s.readACP(cmd, stdout)
+	if err := s.initializeACPSession(resumeID, false); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	s.stateMu.Lock()
+	s.ready = true
+	s.stateMu.Unlock()
+	s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
+	return s, nil
 }
 
 func newAgyACPSessionWithPool(ctx context.Context, pool *agyACPProcessPool, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env, keyEnv []string, hasKeyEnv bool, timeout time.Duration, window int, allowedTools []string, promptPrefix, systemPrompt string, onCapabilities func(thoughtLevels []string)) (*agyACPSession, error) {
@@ -180,6 +304,7 @@ func newAgyACPSessionWithPool(ctx context.Context, pool *agyACPProcessPool, comm
 		modelDisplayNames:  make(map[string]string),
 		currentMode:        mode,
 		onCapabilities:     onCapabilities,
+		idleTools:          make(map[string]struct{}),
 	}
 	s.startSharedInbox()
 	if err := s.initializeACP(resumeID); err != nil {
@@ -189,6 +314,7 @@ func newAgyACPSessionWithPool(ctx context.Context, pool *agyACPProcessPool, comm
 	s.stateMu.Lock()
 	s.ready = true
 	s.stateMu.Unlock()
+	s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
 	return s, nil
 }
 
@@ -251,12 +377,17 @@ func (s *agyACPSession) stopSharedInbox() {
 }
 
 func (s *agyACPSession) initializeACP(resumeID string) error {
+	return s.initializeACPSession(resumeID, false)
+}
+
+func (s *agyACPSession) initializeACPSession(resumeID string, skipInitialize bool) error {
 	var supportsSystemPromptAppend bool
 	if s.shared != nil {
 		s.shared.mu.Lock()
 		supportsSystemPromptAppend = s.shared.supportsSysPrompt
+		s.supportsClose = s.shared.supportsClose
 		s.shared.mu.Unlock()
-	} else {
+	} else if !skipInitialize {
 		initReply, err := s.callACP("initialize", map[string]any{
 			"protocolVersion": 1,
 			"clientCapabilities": map[string]any{
@@ -270,6 +401,7 @@ func (s *agyACPSession) initializeACP(resumeID string) error {
 			return err
 		}
 		supportsSystemPromptAppend = acpSupportsSystemPromptAppend(initReply)
+		s.supportsClose = parseInitSupportsSessionClose(initReply)
 	}
 
 	method := "session/new"
@@ -528,8 +660,18 @@ func (s *agyACPSession) requestACP(method string, params any) (string, map[strin
 }
 
 func (s *agyACPSession) callACP(method string, params any) (json.RawMessage, error) {
+	return s.callACPWithTimeout(method, params, 45*time.Second)
+}
+
+func (s *agyACPSession) callACPWithTimeout(method string, params any, timeout time.Duration) (json.RawMessage, error) {
 	if s.shared != nil {
-		return s.shared.call(s.ctx, method, params)
+		ctx := s.ctx
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(s.ctx, timeout)
+			defer cancel()
+		}
+		return s.shared.call(ctx, method, params)
 	}
 	s.stateMu.Lock()
 	id, request := s.requestACP(method, params)
@@ -541,7 +683,7 @@ func (s *agyACPSession) callACP(method string, params any) (json.RawMessage, err
 	if err != nil {
 		return nil, err
 	}
-	timer := time.NewTimer(45 * time.Second)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case reply := <-ch:
@@ -579,6 +721,15 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 	if midTurn && len(s.prompts) == 0 {
 		s.stateMu.Unlock()
 		return fmt.Errorf("antigravity ACP active turn changed")
+	}
+	if len(s.prompts) == 0 {
+		// A foreground prompt claims the event stream. Cancel idle settlement
+		// and drop events the idle wakeup already left on the shared channel:
+		// the unsolicited reader may have stopped before this Send, so a
+		// debounced result would otherwise be mistaken for the foreground turn.
+		s.cancelIdleWakeLocked()
+		s.discardBufferedEventsLocked()
+		s.cancelPendingPermissionsLocked()
 	}
 	// /ps uses the normal Send entry point to supplement a live turn.
 	midTurn = len(s.prompts) > 0
@@ -631,12 +782,9 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 	if !midTurn {
 		s.turnSequence++
 		s.turnSettling = false
+		s.turnTerminalPending = false
 		s.turnContextUsed = 0
-		timeout := s.timeout
-		if timeout <= 0 {
-			timeout = agyACPDefaultTurnTimeout
-		}
-		s.armACPTurnTimeout(timeout)
+		s.resetACPTurnTimeoutLocked(s.acpTurnTimeout())
 	}
 	s.stateMu.Unlock()
 	if handover != nil {
@@ -655,6 +803,44 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 		}
 	}
 	return nil
+}
+
+func (s *agyACPSession) acpTurnTimeout() time.Duration {
+	if s.timeout > 0 {
+		return s.timeout
+	}
+	return agyACPDefaultTurnTimeout
+}
+
+// Called with stateMu held. Replaces any active timer (including shortening or
+// restoring a longer deadline after a handover is confirmed).
+func (s *agyACPSession) resetACPTurnTimeoutLocked(timeout time.Duration) {
+	if s.turnTimer != nil {
+		s.turnTimer.Stop()
+		s.turnTimer = nil
+	}
+	s.turnDeadline = time.Time{}
+	s.armACPTurnTimeout(timeout)
+}
+
+// Called with stateMu held. When a preceding prompt already ended the turn and
+// this mid-turn prompt is the only remaining entry in s.prompts, qualifying turn
+// activity proves agy has handed over execution to it, even though agy keeps its
+// session/prompt RPC open until this new turn ends.
+func (s *agyACPSession) confirmSoleMidTurnHandoverLocked() {
+	if !s.turnTerminalPending || len(s.prompts) != 1 || s.ctx.Err() != nil {
+		return
+	}
+	if s.turnCancelledSeq > 0 && s.turnCancelledSeq >= s.turnSequence {
+		return
+	}
+	for _, p := range s.prompts {
+		if p.handover != nil {
+			resolveACPPromptHandover(p, nil)
+			s.turnSettling = false
+			s.resetACPTurnTimeoutLocked(s.acpTurnTimeout())
+		}
+	}
 }
 
 // Called with stateMu held. Tightening a deadline never extends the turn.
@@ -692,9 +878,7 @@ func (s *agyACPSession) setACPTurnDeadline(deadline time.Time, allowExtend bool)
 		// the next turn. Flush buffered text and counters before stopping it.
 		s.alive.Store(false)
 		for _, pending := range s.prompts {
-			if pending.handover != nil {
-				pending.handover <- err
-			}
+			resolveACPPromptHandover(pending, err)
 		}
 		clear(s.prompts)
 		s.turnError = err
@@ -746,6 +930,120 @@ func (s *agyACPSession) flushACPText(kind core.EventType) {
 	s.emitACP(core.Event{Type: kind, Content: content})
 }
 
+func (s *agyACPSession) idleFlushDelayValue() time.Duration {
+	if s.idleFlushDelay > 0 {
+		return s.idleFlushDelay
+	}
+	return agyACPIdleFlushDelay
+}
+
+func (s *agyACPSession) cancelIdleWakeOnContext() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.cancelIdleWakeLocked()
+}
+
+func (s *agyACPSession) stopIdleTimerLocked() {
+	s.idleTimerGen++
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+}
+
+func (s *agyACPSession) cancelIdleWakeLocked() {
+	s.stopIdleTimerLocked()
+	s.thought.Reset()
+	s.text.Reset()
+	s.idleActive = false
+	clear(s.idleTools)
+	s.idleAnonymousTools = 0
+	s.usageIncomplete = false
+}
+
+// discardBufferedEventsLocked drops events queued on the shared channel.
+// Idle wakeups emit directly to that channel, and without a reader a
+// debounced EventResult (with any text flushed alongside it) can sit there
+// until the next foreground Send. Callers hold stateMu, so no emitACP can
+// interleave with the drain.
+func (s *agyACPSession) discardBufferedEventsLocked() {
+	for {
+		select {
+		case _, ok := <-s.events:
+			if !ok {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+// cancelPendingPermissionsLocked answers permission requests whose events were
+// dropped at the foreground handoff. Leaving the agent waiting on one would
+// stall the new turn even though its request can no longer reach the user.
+func (s *agyACPSession) cancelPendingPermissionsLocked() {
+	for key, request := range s.permissions {
+		if s.stdin != nil {
+			_ = s.writeACP(map[string]any{
+				"jsonrpc": "2.0", "id": request.id,
+				"result": map[string]any{"outcome": map[string]any{"outcome": "cancelled"}},
+			})
+		}
+		delete(s.permissions, key)
+	}
+}
+
+func (s *agyACPSession) hasPendingIdleWorkLocked() bool {
+	return len(s.idleTools) > 0 || s.idleAnonymousTools > 0 || len(s.permissions) > 0
+}
+
+func (s *agyACPSession) noteIdleActivityLocked() {
+	s.idleActive = true
+	delay := s.idleFlushDelayValue()
+	if s.hasPendingIdleWorkLocked() {
+		delay = s.timeout
+		if delay <= 0 {
+			delay = agyACPDefaultTurnTimeout
+		}
+	}
+	s.stopIdleTimerLocked()
+	gen := s.idleTimerGen
+	s.idleTimer = time.AfterFunc(delay, func() {
+		s.stateMu.Lock()
+		defer s.stateMu.Unlock()
+		if gen != s.idleTimerGen || s.ctx.Err() != nil || len(s.prompts) != 0 ||
+			!s.idleActive {
+			return
+		}
+		s.idleTimer = nil
+		if s.hasPendingIdleWorkLocked() {
+			s.alive.Store(false)
+			s.finishACPIdleWakeLocked(errors.New("antigravity ACP idle wakeup timed out waiting for tool completion"))
+			s.cancel()
+			return
+		}
+		s.finishACPIdleWakeLocked(nil)
+	})
+}
+
+func (s *agyACPSession) finishACPIdleWakeLocked(turnErr error) {
+	s.idleTimer = nil
+	s.flushACPThought()
+	s.flushACPText(core.EventText)
+	if turnErr != nil {
+		s.emitACP(core.Event{Type: core.EventError, Error: turnErr})
+	}
+	s.emitACP(core.Event{
+		Type: core.EventResult, Done: true,
+		Metadata: map[string]any{"agy_usage_incomplete": true},
+	})
+	s.idleActive = false
+	clear(s.idleTools)
+	s.idleAnonymousTools = 0
+	s.usageIncomplete = false
+}
+
 func (s *agyACPSession) acpContextWindow() int {
 	if s.ctxWindowOverride > 0 {
 		return s.ctxWindowOverride
@@ -767,21 +1065,68 @@ func (s *agyACPSession) readACP(cmd *exec.Cmd, stdout io.ReadCloser) {
 	if err == nil {
 		err = io.EOF
 	}
+	s.finishACPRead(err)
+}
+
+func (s *agyACPSession) readACPClaimed(slot *agyACPStandbySlot, lines <-chan []byte) {
+	defer s.wg.Done()
+	for line := range lines {
+		s.dispatchACP(line)
+	}
+	s.alive.Store(false)
+	if s.stdin != nil {
+		_ = s.stdin.Close()
+	}
+	timer := time.NewTimer(agyACPReadEOFWaitGrace)
+	exited := false
+	var err error
+	select {
+	case <-slot.exited:
+		exited = true
+		err = slot.exitError()
+	case <-timer.C:
+	case <-s.ctx.Done():
+		err = s.ctx.Err()
+	}
+	timer.Stop()
+	if !exited {
+		slot.terminate()
+		if slot.cmd != nil && slot.cmd.Process != nil {
+			_ = slot.cmd.Process.Kill()
+		}
+		<-slot.exited
+		if err == nil {
+			err = slot.exitError()
+		}
+	}
+	if err == nil {
+		err = io.EOF
+	}
+	s.finishACPRead(err)
+}
+
+func (s *agyACPSession) finishACPRead(err error) {
 	s.stateMu.Lock()
 	s.alive.Store(false)
 	for _, ch := range s.waiters {
 		ch <- agyACPReply{err: err}
 	}
 	for _, pending := range s.prompts {
-		if pending.handover != nil {
-			pending.handover <- err
-		}
+		resolveACPPromptHandover(pending, err)
 	}
 	if len(s.prompts) > 0 && s.ctx.Err() == nil {
 		s.turnError = fmt.Errorf("antigravity ACP stream closed before turn completion: %w", err)
 		s.usageIncomplete = true
 		clear(s.prompts)
 		s.finishACPTurn()
+	}
+	if len(s.prompts) == 0 {
+		if s.idleActive && s.ctx.Err() == nil {
+			s.stopIdleTimerLocked()
+			s.finishACPIdleWakeLocked(fmt.Errorf("antigravity ACP stream closed during idle wakeup: %w", err))
+		} else {
+			s.cancelIdleWakeLocked()
+		}
 	}
 	s.stateMu.Unlock()
 }
@@ -834,15 +1179,21 @@ func (s *agyACPSession) handleSharedProcessExit(err error) {
 	s.sharedDetached = true
 	s.sharedBorrowActive = false
 	for _, pending := range s.prompts {
-		if pending.handover != nil {
-			pending.handover <- err
-		}
+		resolveACPPromptHandover(pending, err)
 	}
 	if len(s.prompts) > 0 && s.ctx.Err() == nil {
 		s.turnError = fmt.Errorf("antigravity ACP stream closed before turn completion: %w", err)
 		s.usageIncomplete = true
 		clear(s.prompts)
 		s.finishACPTurn()
+	}
+	if len(s.prompts) == 0 {
+		if s.idleActive && s.ctx.Err() == nil {
+			s.stopIdleTimerLocked()
+			s.finishACPIdleWakeLocked(fmt.Errorf("antigravity ACP stream closed during idle wakeup: %w", err))
+		} else {
+			s.cancelIdleWakeLocked()
+		}
 	}
 }
 
@@ -916,7 +1267,7 @@ func (s *agyACPSession) completePromptLocked(id string, result json.RawMessage, 
 		rpcErr = fmt.Errorf("antigravity ACP prompt returned no valid stopReason")
 	}
 	if pending.handover != nil {
-		pending.handover <- rpcErr
+		resolveACPPromptHandover(pending, rpcErr)
 		if rpcErr != nil {
 			// No prior completion can acknowledge this send. A rejected supplement
 			// never replaces the original turn's result, regardless of reply order.
@@ -965,11 +1316,13 @@ func (s *agyACPSession) completePromptLocked(id string, result json.RawMessage, 
 		s.finishACPTurn()
 	} else {
 		s.turnSettling = true
+		s.turnTerminalPending = true
 		s.armACPTurnTimeout(agyACPSettlementTimeout)
 	}
 }
 
 func (s *agyACPSession) finishACPTurn() {
+	s.turnTerminalPending = false
 	if s.turnTimer != nil {
 		s.turnTimer.Stop()
 		s.turnTimer = nil
@@ -1036,21 +1389,42 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 		return
 	}
 	u := notification.Update
-	// Context usage describes the session, even between prompt turns.
-	if len(s.prompts) == 0 && u.Kind != "usage_update" {
-		return
+	idle := len(s.prompts) == 0
+	idleActivity := false
+	if idle {
+		switch u.Kind {
+		case "agent_thought_chunk", "agent_message_chunk", "tool_call", "tool_call_update", "plan":
+		case "usage_update":
+		default:
+			return
+		}
 	}
 	switch u.Kind {
 	case "agent_thought_chunk":
 		if text, ok := extractACPTextBlock(u.Content); ok {
+			if text != "" {
+				s.confirmSoleMidTurnHandoverLocked()
+			}
 			s.thought.WriteString(text)
+			idleActivity = idle && text != "" && (strings.TrimSpace(text) != "" || s.idleActive)
 		}
 	case "agent_message_chunk":
 		s.flushACPThought()
 		if text, ok := extractACPTextBlock(u.Content); ok {
-			s.text.WriteString(text)
+			if idle {
+				// The background reader must own text before a foreground claim
+				// cancels it; only the settlement result waits for the debounce.
+				s.emitACP(core.Event{Type: core.EventText, Content: text})
+				idleActivity = text != ""
+			} else {
+				if text != "" {
+					s.confirmSoleMidTurnHandoverLocked()
+				}
+				s.text.WriteString(text)
+			}
 		}
 	case "tool_call":
+		s.confirmSoleMidTurnHandoverLocked()
 		s.flushACPThought()
 		s.flushACPText(core.EventThinking)
 		toolName := firstNonEmptyACP(u.Name, u.Title)
@@ -1064,8 +1438,25 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			ToolInput:    toolInput,
 			ToolInputRaw: rawInputMap,
 		})
+		if idle {
+			if u.ID == "" {
+				s.idleAnonymousTools++
+			} else {
+				if s.idleTools == nil {
+					s.idleTools = make(map[string]struct{})
+				}
+				s.idleTools[u.ID] = struct{}{}
+			}
+		}
+		idleActivity = idle
 	case "tool_call_update":
 		if u.Status != "completed" && u.Status != "failed" {
+			if idle {
+				if !s.idleActive {
+					return
+				}
+				s.noteIdleActivityLocked()
+			}
 			return
 		}
 		s.flushACPThought()
@@ -1081,12 +1472,24 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			ToolExitCode: exitCode,
 			ToolSuccess:  &success,
 		})
+		if idle {
+			if u.ID == "" {
+				if s.idleAnonymousTools > 0 {
+					s.idleAnonymousTools--
+				}
+			} else {
+				delete(s.idleTools, u.ID)
+			}
+		}
+		idleActivity = idle
 	case "plan":
 		var entries []acpPlanEntry
 		if json.Unmarshal(u.Entries, &entries) == nil {
 			if formatted := formatACPPlan(entries); formatted != "" {
+				s.confirmSoleMidTurnHandoverLocked()
 				s.flushACPThought()
 				s.emitACP(core.Event{Type: core.EventThinking, Content: formatted})
+				idleActivity = idle
 			}
 		}
 	case "usage_update":
@@ -1123,6 +1526,9 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 		}
 		s.usageMu.Unlock()
 	}
+	if idleActivity {
+		s.noteIdleActivityLocked()
+	}
 }
 
 func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage) {
@@ -1143,6 +1549,7 @@ func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage
 		return
 	}
 	toolName := firstNonEmptyACP(request.Tool.Name, request.Tool.Title)
+	s.confirmSoleMidTurnHandoverLocked()
 	if s.isToolAllowed(toolName) {
 		outcome := map[string]any{"outcome": "cancelled"}
 		for _, option := range request.Options {
@@ -1166,6 +1573,9 @@ func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage
 		ToolInput:    toolInput,
 		ToolInputRaw: rawInputMap,
 	})
+	if len(s.prompts) == 0 && s.ready {
+		s.noteIdleActivityLocked()
+	}
 }
 
 func (s *agyACPSession) isToolAllowed(toolName string) bool {
@@ -1447,6 +1857,9 @@ func (s *agyACPSession) RespondPermission(id string, result core.PermissionResul
 		return err
 	}
 	delete(s.permissions, id)
+	if len(s.prompts) == 0 && s.idleActive {
+		s.noteIdleActivityLocked()
+	}
 	return nil
 }
 
@@ -1621,6 +2034,7 @@ func (s *agyACPSession) CancelTurn() error {
 	s.stateMu.Lock()
 	if len(s.prompts) > 0 && s.ctx.Err() == nil {
 		s.turnSettling = true
+		s.turnCancelledSeq = s.turnSequence
 		s.armACPTurnTimeout(agyACPSettlementTimeout)
 	}
 	s.stateMu.Unlock()
@@ -1628,14 +2042,41 @@ func (s *agyACPSession) CancelTurn() error {
 }
 
 func (s *agyACPSession) Close() error {
+	var cleanClose, supportsClose, isShared bool
+	var sessionID string
+	// Never block on stateMu before s.cancel(): readACP may hold stateMu while
+	// blocked in emitACP into an undrained event buffer.
+	if s.stateMu.TryLock() {
+		isShared = s.shared != nil
+		cleanClose = s.ready && len(s.prompts) == 0 && s.ctx.Err() == nil && s.alive.Load() && s.turnError == nil
+		sessionID = s.CurrentSessionID()
+		supportsClose = s.supportsClose
+		s.stateMu.Unlock()
+		cleanClose = cleanClose && sessionID != ""
+	}
+	if !isShared && cleanClose && supportsClose {
+		_, _ = s.callACPWithTimeout("session/close", map[string]any{"sessionId": sessionID}, 200*time.Millisecond)
+	}
+
 	// Unblock a reader emitting into a full event buffer before taking its
 	// state lock; the engine may have stopped consuming events already.
 	s.alive.Store(false)
+	if s.idleContextStop != nil {
+		s.idleContextStop()
+	}
 	s.cancel()
+	if s.procCancel != nil {
+		s.procCancel()
+	}
 	s.stateMu.Lock()
+	s.turnTerminalPending = false
+	s.turnSettling = false
 	if s.turnTimer != nil {
 		s.turnTimer.Stop()
+		s.turnTimer = nil
 	}
+	s.turnDeadline = time.Time{}
+	s.cancelIdleWakeLocked()
 	shared := s.shared
 	shouldDetach := shared != nil && !s.sharedDetached
 	s.sharedDetached = true
@@ -1661,8 +2102,14 @@ func (s *agyACPSession) Close() error {
 	if s.stdin != nil {
 		_ = s.stdin.Close()
 	}
-	_ = forceKillCmd(cmd)
-	return s.antigravitySession.Close()
+	if s.standby == nil {
+		_ = forceKillCmd(cmd)
+	}
+	closeErr := s.antigravitySession.Close()
+	if closeErr == nil && cleanClose && s.standby != nil && s.standbySpec.Key != "" {
+		s.standby.scheduleWarm(s.standbySpec)
+	}
+	return closeErr
 }
 
 func acpSupportsSystemPromptAppend(initReply json.RawMessage) bool {

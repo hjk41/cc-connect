@@ -93,6 +93,7 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 	s.mux.HandleFunc("/sessions", s.handleSessions)
 	s.mux.HandleFunc("/session/cancel", s.handleSessionCancel)
 	s.mux.HandleFunc("/session/steer", s.handleSessionSteer)
+	s.mux.HandleFunc("/model", s.handleModel)
 	s.mux.HandleFunc("/cron/add", s.handleCronAdd)
 	s.mux.HandleFunc("/cron/list", s.handleCronList)
 	s.mux.HandleFunc("/cron/info", s.handleCronInfo)
@@ -107,6 +108,9 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 	s.mux.HandleFunc("/relay/send", s.handleRelaySend)
 	s.mux.HandleFunc("/relay/bind", s.handleRelayBind)
 	s.mux.HandleFunc("/relay/binding", s.handleRelayBinding)
+	s.mux.HandleFunc("/processes/diagnostics", s.handleProcessDiagnostics)
+	s.mux.HandleFunc("/processes/signal", s.handleProcessSignal)
+	s.mux.HandleFunc("/processes/cleanup-orphans", s.handleCleanupOrphans)
 
 	return s, nil
 }
