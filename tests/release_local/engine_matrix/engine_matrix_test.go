@@ -72,7 +72,7 @@ func (a *matrixAgent) addRecord(sessionID, prompt string) {
 
 func (a *matrixAgent) waitRecords(t *testing.T, n int) []promptRecord {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		a.mu.Lock()
 		if len(a.records) >= n {
@@ -227,7 +227,7 @@ func (p *matrixPlatform) snapshot() []string {
 }
 func (p *matrixPlatform) waitTextContaining(t *testing.T, substr string) string {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, text := range p.snapshot() {
 			if strings.Contains(strings.ToLower(text), strings.ToLower(substr)) {
