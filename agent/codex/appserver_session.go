@@ -251,6 +251,9 @@ type appServerSession struct {
 	compactDone        chan struct{} // guarded by stateMu; only the Send caller emits completion
 	compactTimeout     time.Duration // zero uses the production timeout
 
+	goal         *core.Goal
+	goalRevision uint64
+
 	runtimeMu sync.RWMutex
 	usage     *core.UsageReport
 	context   *core.ContextUsage
@@ -336,6 +339,7 @@ func newAppServerSession(
 		_ = s.Close()
 		return nil, err
 	}
+	s.probeGoal(resumeID)
 	if err := s.refreshUsage(context.Background()); err != nil {
 		slog.Debug("codex app-server: initial rate limit fetch failed", "error", err)
 	}
@@ -674,6 +678,17 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 		return fmt.Errorf("codex app-server thread id is empty")
 	}
 
+	input := codexTurnInput(prompt, imagePaths)
+
+	if activeTurn != "" {
+		return s.steerTurn(threadID, activeTurn, input)
+	}
+	return s.startTurn(threadID, input, turnRevision)
+}
+
+// codexTurnInput builds the app-server input array for a prompt and its staged
+// images. Every path that sends a turn uses it, so the shape stays in one place.
+func codexTurnInput(prompt string, imagePaths []string) []map[string]any {
 	input := make([]map[string]any, 0, 1+len(imagePaths))
 	input = append(input, map[string]any{
 		"type":          "text",
@@ -686,11 +701,7 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 			"path": path,
 		})
 	}
-
-	if activeTurn != "" {
-		return s.steerTurn(threadID, activeTurn, input)
-	}
-	return s.startTurn(threadID, input, turnRevision)
+	return input
 }
 
 func (s *appServerSession) startTurn(threadID string, input []map[string]any, turnRevision uint64) error {
@@ -1509,6 +1520,8 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 	case "thread/compacted":
 		s.signalCompaction(scope.ThreadID)
 
+	case "thread/goal/updated", "thread/goal/cleared":
+		s.handleGoalNotification(method, paramsRaw)
 	case "turn/started":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsThreadNotification(method, notif.ThreadID) {

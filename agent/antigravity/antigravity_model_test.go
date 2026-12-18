@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -412,4 +413,53 @@ func TestAgyACPInitMetadataFeedsSharedModelCacheAcrossWorkspaces(t *testing.T) {
 	if !wsA.SetActiveProvider("alt") || !wsA.SetActiveProvider("") {
 		t.Fatal("SetActiveProvider failed")
 	}
+}
+
+func TestSkillDirs_IncludesAgentsAndGemini(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	workDir := filepath.Join(t.TempDir(), "ws")
+
+	a := &Agent{workDir: workDir}
+	dirs := a.SkillDirs()
+	want := []string{
+		filepath.Join(workDir, ".agents", "skills"),
+		filepath.Join(workDir, ".gemini", "skills"),
+		filepath.Join(homeDir, ".agents", "skills"),
+		filepath.Join(homeDir, ".gemini", "skills"),
+	}
+	if len(dirs) != len(want) {
+		t.Fatalf("SkillDirs() = %v, want %v", dirs, want)
+	}
+	for i := range want {
+		if dirs[i] != want[i] {
+			t.Fatalf("SkillDirs()[%d] = %q, want %q", i, dirs[i], want[i])
+		}
+	}
+}
+
+func TestWorkDirConcurrentAccess_NoRace(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+	a := &Agent{workDir: t.TempDir()}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if idx%2 == 0 {
+					a.SetWorkDir(filepath.Join(t.TempDir(), "ws"))
+				} else {
+					_ = a.SkillDirs()
+					_ = a.CommandDirs()
+					_ = a.ProjectMemoryFile()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

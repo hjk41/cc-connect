@@ -177,8 +177,8 @@ func TestAgent_CompressCommandAndSystemPromptSupport(t *testing.T) {
 	}
 
 	aOld := &Agent{cmd: oldBin, workDir: dir}
-	if got := aOld.CompressCommand(); got != "" {
-		t.Fatalf("legacy CompressCommand() = %q, want empty", got)
+	if got := aOld.CompressCommand(); got != "/compact" {
+		t.Fatalf("legacy CompressCommand() = %q, want /compact", got)
 	}
 	if aOld.HasSystemPromptSupport() {
 		t.Fatalf("legacy HasSystemPromptSupport() = true, want false")

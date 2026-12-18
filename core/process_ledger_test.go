@@ -261,8 +261,8 @@ func TestProcessLedgerReapOrphansDeadOwnerAndDetachedGrandchild(t *testing.T) {
 	sessionKey := "feishu:oc_reap:root:om_grandchild"
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 	// Spawn child in its own process group that spawns a tagged detached grandchild.
-	// Keep the shell alive after wait returns so reaping the grandchild first
-	// cannot let the shell exit on its own before the parent kill check runs
+	// Keep the root alive when the reaper kills the grandchild first; otherwise
+	// wait can return and the shell can exit before its own PID is signalled
 	// (especially on macOS where /bin/ps verification takes a few milliseconds).
 	script := "sleep 30 & echo $! > " + strconv.Quote(pidFile) + "; wait; exec sleep 30"
 	child := exec.Command("sh", "-c", script)

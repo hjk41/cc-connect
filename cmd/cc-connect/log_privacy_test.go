@@ -87,26 +87,18 @@ func TestForegroundConfigErrorDetailsAreNotKeptInManagedLog(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = slave.Close()
-			type ptyRead struct {
-				data []byte
-				err  error
-			}
-			readCh := make(chan ptyRead, 1)
-			go func() {
-				data, readErr := io.ReadAll(master)
-				readCh <- ptyRead{data: data, err: readErr}
-			}()
+			// Drain the PTY while the helper is running, before the last
+			// slave close can discard unread output on macOS.
+			terminalOutput, readErr := io.ReadAll(master)
 			err = cmd.Wait()
-			res := <-readCh
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != 1 || stdout.Len() != 0 {
 				t.Fatalf("expected startup failure and empty stdout, got error %v, stdout length %d", err, stdout.Len())
 			}
 			// Linux reports EIO when the last slave closes; BSDs return EOF.
-			if res.err != nil && !errors.Is(res.err, syscall.EIO) {
-				t.Fatal(res.err)
+			if readErr != nil && !errors.Is(readErr, syscall.EIO) {
+				t.Fatal(readErr)
 			}
-			terminalOutput := res.data
 
 			if !managedLog {
 				for _, want := range []string{"cannot load configuration", path, "parse config", "toml:"} {

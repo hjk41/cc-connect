@@ -117,17 +117,24 @@ func TestHelpMenusCoverEveryBuiltinCommand(t *testing.T) {
 			listed[strings.TrimPrefix(item.command, "/")] = true
 		}
 	}
-	for _, command := range builtinCommands {
-		if !listed[command.id] {
-			t.Errorf("help cards omit /%s", command.id)
-		}
-		for _, lang := range []Language{LangEnglish, LangChinese, LangTraditionalChinese, LangJapanese, LangSpanish} {
+	for _, lang := range []Language{LangEnglish, LangChinese, LangTraditionalChinese, LangJapanese, LangSpanish} {
+		p := &stubPlatformEngine{n: "test"}
+		e := NewEngine("test", &stubAgent{}, []Platform{p}, "", lang)
+		e.SetBackgroundConfig(true, 3)
+		e.cmdHelp(p, &Message{SessionKey: "test:user", ReplyCtx: "ctx"})
+		plainHelp := strings.Join(p.getSent(), "\n")
+		for _, command := range builtinCommands {
 			if messages[MsgKey(command.id)][lang] == "" {
 				t.Errorf("help description (%s) missing for /%s", lang, command.id)
 			}
-			if !strings.Contains("\n"+NewI18n(lang).T(MsgHelp), "\n/"+command.id+"\n") && !strings.Contains("\n"+NewI18n(lang).T(MsgHelp), "\n/"+command.id+" ") {
+			if !strings.Contains("\n"+plainHelp, "\n/"+command.id+"\n") && !strings.Contains("\n"+plainHelp, "\n/"+command.id+" ") {
 				t.Errorf("plain help (%s) omits /%s", lang, command.id)
 			}
+		}
+	}
+	for _, command := range builtinCommands {
+		if !listed[command.id] {
+			t.Errorf("help cards omit /%s", command.id)
 		}
 	}
 }
@@ -166,6 +173,7 @@ func TestHelpMenuButtonsOpenEveryDestination(t *testing.T) {
 				p := &configMenuCardPlatform{stubCardPlatform: stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}
 				dir := t.TempDir()
 				e := NewEngine("test", &helpMenuAgent{workDir: dir}, []Platform{p}, filepath.Join(dir, "sessions.json"), LangEnglish)
+				e.SetBackgroundConfig(true, 3)
 				e.SetAdminFrom("owner")
 				e.onPlatformReady(p)
 				t.Cleanup(func() {

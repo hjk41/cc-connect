@@ -138,6 +138,10 @@ type replyContext struct {
 	// receiveIDType selects which Feishu ID space chatID belongs to:
 	// "" or "chat_id" (default), "open_id", "union_id".
 	receiveIDType string
+	// backfillThreadID is the Feishu thread whose earlier attachments from
+	// the sender are forwarded with this explicit @bot message when
+	// attachment_wait = "mention" is active; see thread_files.go.
+	backfillThreadID string
 }
 
 type Platform struct {
@@ -159,6 +163,7 @@ type Platform struct {
 	progressStyle              string
 	useInteractiveCard         bool
 	streamingConfig            map[string]any
+	enableImageGallery         bool
 	self                       core.Platform
 	reactionEmoji              string
 	ackEmoji                   string
@@ -237,6 +242,10 @@ type Platform struct {
 	// without requiring another @bot mention. Value is the last @bot time; with
 	// attachment_wait = "mention" it doubles as the activity TTL.
 	activeThreadSessions sync.Map // sessionKey -> time.Time
+	// threadBackfillDenied remembers threads already told that listing them
+	// is denied, so a missing scope reaches the agent once per TTL, not every
+	// turn. Bounded; see deniedThreads.
+	threadBackfillDenied deniedThreads
 
 	// attachment_wait (issue #2186). In "mention" mode, unmentioned
 	// attachment-only messages in an active thread are staged per
@@ -656,6 +665,14 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if v, ok := opts["enable_feishu_card"].(bool); ok {
 		useInteractiveCard = v
 	}
+	enableImageGallery := false
+	if raw, exists := opts["enable_image_gallery"]; exists {
+		var ok bool
+		enableImageGallery, ok = raw.(bool)
+		if !ok {
+			return nil, fmt.Errorf("%s: enable_image_gallery must be a boolean", name)
+		}
+	}
 
 	streamingConfig := map[string]any{}
 	for _, field := range []struct {
@@ -782,10 +799,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	}
 	encryptKey, _ := opts["encrypt_key"].(string)
 
-	var clientOpts []lark.ClientOptionFunc
-	if domain != lark.FeishuBaseUrl {
-		clientOpts = append(clientOpts, lark.WithOpenBaseUrl(domain))
-	}
+	clientOpts := feishuClientOptions(domain)
 
 	welcomeCtx, welcomeCancel := context.WithCancel(context.Background())
 	base := &Platform{
@@ -801,6 +815,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		progressStyle:              progressStyle,
 		useInteractiveCard:         useInteractiveCard,
 		streamingConfig:            streamingConfig,
+		enableImageGallery:         enableImageGallery,
 		reactionEmoji:              reactionEmoji,
 		ackEmoji:                   ackEmoji,
 		doneEmoji:                  doneEmoji,
@@ -1622,7 +1637,13 @@ func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	if rc.receiptMessageID == rc.messageID && rc.receiptEmoji != "" && rc.receiptEmoji == p.reactionEmoji {
 		return func() {}
 	}
-	reactionID := p.addReaction(rc.messageID)
+	// Bound the reaction round-trip: StartTyping is called synchronously on the
+	// turn's goroutine, so a hung reaction API would stall the whole turn. The
+	// stop function keeps using the platform's own context because it only
+	// fires later, after the turn is over.
+	reactionCtx, cancel := context.WithTimeout(ctx, typingReactionTimeout)
+	reactionID := p.addReactionWithEmojiContext(reactionCtx, rc.messageID, p.reactionEmoji)
+	cancel()
 	return func() {
 		go p.removeReaction(rc.messageID, reactionID)
 	}
@@ -1640,6 +1661,10 @@ func (p *Platform) AddDoneReaction(rctx any) {
 	}
 	go p.addReactionWithEmoji(rc.messageID, p.doneEmoji)
 }
+
+// typingReactionTimeout bounds the synchronous reaction that StartTyping adds,
+// so an unresponsive reaction API cannot hold the turn's goroutine.
+const typingReactionTimeout = 5 * time.Second
 
 const recalledMessageTTL = 10 * time.Minute
 
@@ -2738,6 +2763,13 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	} else {
 		rctx.bootstrapThread = p.markThreadSessionActive(sessionKey) || rctx.bootstrapThread
 	}
+	// With attachment_wait = "mention" (#2186), also backfill earlier thread
+	// attachments from the same sender via the thread message list so files
+	// uploaded before bot engagement or before a process restart are recovered
+	// alongside in-memory staged attachments.
+	if p.attachmentWaitMentionEnabled() && p.threadIsolation && chatType == "group" && botMentioned && !replyAll && isThreadSessionKey(sessionKey) {
+		rctx.backfillThreadID = stringValue(msg.ThreadId)
+	}
 	if rctx.bootstrapThread && parentID == "" {
 		parentID = stringValue(msg.RootId)
 	}
@@ -2746,14 +2778,11 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// blocked by IO-heavy operations (image/audio download, handler HTTP calls).
 	// The dedup and old-message checks above remain synchronous to guarantee
 	// correctness before spawning the goroutine.
-	dispatchTimeMs := createTimeMs
-	if len(staged) > 0 && admittedBeforeDownload && !p.strictInbound {
-		// A later text may finish while these attachments download. The
-		// instruction was ordered at ingress, so its time is no longer a
-		// valid stale check after this asynchronous work.
-		dispatchTimeMs = 0
-	}
-	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, chatType, rctx, parentID, dispatchTimeMs, groupHistoryCtx, staged)
+	// Keep the original createTimeMs so thread attachment backfill can exclude
+	// messages newer than this trigger even when staged attachments are present;
+	// orderingTimeMs in dispatchMessageWithHistory drops the stale watermark
+	// once async staging or backfill has run for a non-strict admitted message.
+	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, chatType, rctx, parentID, createTimeMs, groupHistoryCtx, staged)
 
 	return nil
 }
@@ -2889,6 +2918,15 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		// Fetching staged media may finish after a later text was accepted.
 		orderingTimeMs = 0
 	}
+	textOrderingTimeMs := func(text string) int64 {
+		if p.strictInbound || !rctx.admittedBeforeAsync {
+			return orderingTimeMs
+		}
+		if len(staged) > 0 || (rctx.backfillThreadID != "" && userID != "" && !isEngineCommandText(text)) {
+			return 0
+		}
+		return orderingTimeMs
+	}
 
 	switch msgType {
 	case "text":
@@ -2908,8 +2946,11 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		// zero file-resource API calls.
 		approvedFileMetas := p.filterQuotedFilesForUser(quoted.files, mentions, userID)
 		quotedFiles := p.downloadQuotedFiles(ctx, approvedFileMetas)
-		if text == "" && historyText == "" && quoted.text == "" && len(quoted.images) == 0 && len(quotedFiles) == 0 &&
-			len(stagedImages) == 0 && len(stagedFiles) == 0 {
+		backfill := p.backfillThreadAttachments(ctx, rctx, messageID, userID, text, createTimeMs, forwardedAttachmentIDs(parentID, quoted, approvedFileMetas, staged))
+		allFiles := append(append(quotedFiles, backfill.files...), stagedFiles...)
+		allImages := append(append(quoted.images, backfill.images...), stagedImages...)
+		extraContent := joinFeishuExtraContent(append([]string{quotedExtra}, backfill.notices...)...)
+		if text == "" && historyText == "" && extraContent == "" && len(allImages) == 0 && len(allFiles) == 0 {
 			slog.Debug(p.tag()+": dropping empty text after mention stripping",
 				"message_id", messageID,
 				"raw_text_len", len(textBody.Text),
@@ -2926,9 +2967,9 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			ChatType: chatType, Mentions: p.coreMentions(mentions),
-			Content: text, ExtraContent: quotedExtra,
-			Images: append(quoted.images, stagedImages...), Files: append(quotedFiles, stagedFiles...), ReplyCtx: rctx,
-			UserMessageTimeMs: orderingTimeMs,
+			Content: text, ExtraContent: extraContent,
+			Images: allImages, Files: allFiles, ReplyCtx: rctx,
+			UserMessageTimeMs: textOrderingTimeMs(text),
 		})
 
 	case "image":
@@ -3037,11 +3078,14 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		textParts, images := p.extractPostParts(messageID, post, mentions...)
 		files, notices := p.downloadPostFiles(messageID, post.Files, strings.Join(textParts, "\n"))
 		textParts = append(textParts, notices...)
-		files = append(files, p.downloadQuotedFiles(ctx, p.filterQuotedFilesForUser(quoted.files, mentions, userID))...)
+		approvedFileMetas := p.filterQuotedFilesForUser(quoted.files, mentions, userID)
+		files = append(files, p.downloadQuotedFiles(ctx, approvedFileMetas)...)
 		text := stripMentions(strings.Join(textParts, "\n"), mentions, p.getBotOpenID())
-		images = append(images, stagedImages...)
-		files = append(files, stagedFiles...)
-		if text == "" && historyText == "" && len(images) == 0 && len(files) == 0 && quoted.text == "" && len(quoted.images) == 0 {
+		backfill := p.backfillThreadAttachments(ctx, rctx, messageID, userID, text, createTimeMs, forwardedAttachmentIDs(parentID, quoted, approvedFileMetas, staged))
+		images = append(append(images, backfill.images...), stagedImages...)
+		files = append(append(files, backfill.files...), stagedFiles...)
+		extraContent := joinFeishuExtraContent(append([]string{quotedExtra}, backfill.notices...)...)
+		if text == "" && historyText == "" && len(images) == 0 && len(files) == 0 && extraContent == "" && len(quoted.images) == 0 {
 			return
 		}
 		// Flush any image batch buffered earlier in this session (#1686 P1-B).
@@ -3050,9 +3094,9 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			SessionKey: sessionKey, Platform: p.platformName,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
-			Content: text, ExtraContent: quotedExtra, Images: append(quoted.images, images...), Files: files,
+			Content: text, ExtraContent: extraContent, Images: append(quoted.images, images...), Files: files,
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: orderingTimeMs,
+			UserMessageTimeMs: textOrderingTimeMs(text),
 		})
 
 	case "file":
@@ -5536,14 +5580,21 @@ func (p *Platform) buildReplyMessageReqBodyWithUUID(rc replyContext, msgType, co
 }
 
 func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, content string) error {
+	return p.replyMessageWithUUID(ctx, rc, msgType, content, "")
+}
+
+func (p *Platform) replyMessageWithUUID(ctx context.Context, rc replyContext, msgType, content, idempotencyKey string) error {
+	requireConfirmation := idempotencyKey != ""
 	// One idempotency key for every attempt of this send. Feishu dedupes on
 	// Uuid, so a transient retry (or a caller re-send that reuses the same
 	// logical send) does not post a duplicate when an earlier attempt already
 	// delivered despite returning code=2200 "internal error".
-	replyUUID := uuid.NewString()
+	if !requireConfirmation {
+		idempotencyKey = uuid.NewString()
+	}
 	req := larkim.NewReplyMessageReqBuilder().
 		MessageId(rc.messageID).
-		Body(p.buildReplyMessageReqBodyWithUUID(rc, msgType, content, replyUUID)).
+		Body(p.buildReplyMessageReqBodyWithUUID(rc, msgType, content, idempotencyKey)).
 		Build()
 	return p.withTransientRetry(ctx, "reply", func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, "reply", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
@@ -5559,6 +5610,9 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 					return fmt.Errorf("%s: reply failed code=%d msg=%s: %w", p.tag(), resp.Code, resp.Msg, core.ErrMaybeDelivered)
 				}
 				return fmt.Errorf("%s: reply failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
+			}
+			if requireConfirmation && (resp.Data == nil || strings.TrimSpace(stringValue(resp.Data.MessageId)) == "") {
+				return fmt.Errorf("%s: reply confirmation missing message_id", p.tag())
 			}
 			return nil
 		})
@@ -5580,13 +5634,17 @@ func createMessageReceiveIDType(receiveIDType string) string {
 }
 
 func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msgType, content, op string) error {
+	return p.createMessageWithUUID(ctx, chatID, receiveIDType, msgType, content, op, "")
+}
+
+func (p *Platform) createMessageWithUUID(ctx context.Context, chatID, receiveIDType, msgType, content, op, uuid string) error {
+	body := larkim.NewCreateMessageReqBodyBuilder().ReceiveId(chatID).MsgType(msgType).Content(content)
+	if uuid != "" {
+		body.Uuid(uuid)
+	}
 	req := larkim.NewCreateMessageReqBuilder().
 		ReceiveIdType(createMessageReceiveIDType(receiveIDType)).
-		Body(larkim.NewCreateMessageReqBodyBuilder().
-			ReceiveId(chatID).
-			MsgType(msgType).
-			Content(content).
-			Build()).
+		Body(body.Build()).
 		Build()
 	return p.withTransientRetry(ctx, op, func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, op, func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
@@ -5596,6 +5654,9 @@ func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msg
 			}
 			if !resp.Success() {
 				return fmt.Errorf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
+			}
+			if uuid != "" && (resp.Data == nil || strings.TrimSpace(stringValue(resp.Data.MessageId)) == "") {
+				return fmt.Errorf("%s: %s confirmation missing message_id", p.tag(), op)
 			}
 			return nil
 		})
@@ -5643,13 +5704,25 @@ func (p *Platform) replayAPIClient() *lark.Client {
 	return p.replayClient
 }
 
-func newFeishuReplayClient(appID, appSecret, domain string) *lark.Client {
-	var opts []lark.ClientOptionFunc
-	opts = append(opts, lark.WithEnableTokenCache(false))
+// feishuRequestTimeout bounds every Feishu SDK HTTP request. Without it the
+// SDK falls back to http.DefaultClient, whose zero timeout lets a stalled call
+// block indefinitely.
+const feishuRequestTimeout = 30 * time.Second
+
+func feishuClientOptions(domain string) []lark.ClientOptionFunc {
+	opts := []lark.ClientOptionFunc{lark.WithReqTimeout(feishuRequestTimeout)}
 	if domain != "" && domain != lark.FeishuBaseUrl {
 		opts = append(opts, lark.WithOpenBaseUrl(domain))
 	}
-	return lark.NewClient(appID, appSecret, opts...)
+	return opts
+}
+
+func newFeishuReplayClientOptions(domain string) []lark.ClientOptionFunc {
+	return append([]lark.ClientOptionFunc{lark.WithEnableTokenCache(false)}, feishuClientOptions(domain)...)
+}
+
+func newFeishuReplayClient(appID, appSecret, domain string) *lark.Client {
+	return lark.NewClient(appID, appSecret, newFeishuReplayClientOptions(domain)...)
 }
 
 func isTenantAccessTokenInvalid(err error) bool {
