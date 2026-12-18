@@ -43,6 +43,10 @@ func TestBackgroundCompletion_CardAndDelivery(t *testing.T) {
 	if _, _, err := e.sessions.RotateForeground(key, key, "default", LaneStatusRunning, "test", "", 3); err != nil {
 		t.Fatal(err)
 	}
+	// Backdate StartedAt so elapsed > 0 regardless of Windows wall-clock granularity.
+	e.sessions.mu.Lock()
+	e.sessions.chatLanes[key].Lanes[key].StartedAt = time.Now().Add(-2 * time.Second)
+	e.sessions.mu.Unlock()
 	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
 	state := &interactiveState{laneKey: key, laneID: 1, baseSessionKey: key, currentQuestion: strings.Repeat("问", 120), platform: p}
 	e.deliverBackgroundCompletion(state, e.sessions, s, "NO_REPLY", true, LaneStatusCompleted, "")
