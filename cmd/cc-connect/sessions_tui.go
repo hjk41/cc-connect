@@ -138,7 +138,7 @@ func (m sessionsModel) viewDetail() string {
 	record := m.records[m.selected]
 
 	var b strings.Builder
-	b.WriteString(headerStyle.Render(fmt.Sprintf("Session: %s (%s)", record.GlobalID, record.Name)))
+	b.WriteString(headerStyle.Render(sessionHeader(record)))
 	b.WriteString("\n")
 	b.WriteString(dimStyle.Render(fmt.Sprintf("Platform: %s | User: %s | Group: %s | Messages: %d",
 		record.Platform, displayUser(record), displayGroup(record), record.Messages)))
@@ -200,11 +200,11 @@ func (m sessionsModel) buildTable() table.Model {
 func (m sessionsModel) calcColumns() []table.Column {
 	// Fixed-width columns
 	const (
-		colNum       = 4
-		colMsgs      = 6
-		colLastTime  = 19
-		fixedTotal   = colNum + colMsgs + colLastTime // 29
-		separators   = 7                               // padding between 7 columns
+		colNum      = 4
+		colMsgs     = 6
+		colLastTime = 19
+		fixedTotal  = colNum + colMsgs + colLastTime // 29
+		separators  = 7                              // padding between 7 columns
 	)
 
 	remaining := m.width - fixedTotal - separators

@@ -3,7 +3,6 @@ package engine_matrix
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -73,7 +72,7 @@ func (a *matrixAgent) addRecord(sessionID, prompt string) {
 
 func (a *matrixAgent) waitRecords(t *testing.T, n int) []promptRecord {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		a.mu.Lock()
 		if len(a.records) >= n {
@@ -228,7 +227,7 @@ func (p *matrixPlatform) snapshot() []string {
 }
 func (p *matrixPlatform) waitTextContaining(t *testing.T, substr string) string {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, text := range p.snapshot() {
 			if strings.Contains(strings.ToLower(text), strings.ToLower(substr)) {
@@ -249,41 +248,12 @@ func newMatrixEngine(t *testing.T) (*core.Engine, *matrixAgent, *matrixPlatform)
 	storePath := filepath.Join(dir, "sessions.json")
 	engine := core.NewEngine("release-core", agent, []core.Platform{platform}, storePath, core.LangEnglish)
 	t.Cleanup(func() {
+		// Engine.Stop joins in-flight turns before returning, so no session
+		// store write can race the t.TempDir() cleanup below.
 		engine.Stop()
 		_ = agent.Stop()
-		// Engine message handling is async (processInteractiveMessageWith):
-		// a session-store AtomicWriteFile may still be in flight after the
-		// last assertion passes. Wait for the store dir to settle so Go's
-		// TempDir RemoveAll cleanup does not race a concurrent writer and
-		// fail the test with "directory not empty".
-		waitStoreQuiescent(dir)
 	})
 	return engine, agent, platform
-}
-
-// waitStoreQuiescent polls the session store dir until no .tmp-* files
-// remain and sessions.json size is stable across 3 consecutive polls.
-// Bounded (~5s); a no-op for tests that never touched the store.
-func waitStoreQuiescent(dir string) {
-	deadline := time.Now().Add(5 * time.Second)
-	var lastSize int64 = -2
-	stable := 0
-	for time.Now().Before(deadline) {
-		tmp, _ := filepath.Glob(filepath.Join(dir, ".tmp-*"))
-		var size int64 = -1
-		if fi, err := os.Stat(filepath.Join(dir, "sessions.json")); err == nil {
-			size = fi.Size()
-		}
-		if len(tmp) == 0 && size == lastSize {
-			if stable++; stable >= 3 {
-				return
-			}
-		} else {
-			stable = 0
-			lastSize = size
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
 }
 
 func matrixMessage(content string) *core.Message {

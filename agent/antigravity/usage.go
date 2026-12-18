@@ -45,9 +45,16 @@ type agyUsageBucket struct {
 	ResetTime         string  `json:"reset_time"`
 }
 
-// GetUsage implements core.UsageReporter by querying `agy usage --json`.
-// It prefers structured JSON output and falls back to the tab-separated
-// `agy usage` text format when a wrapper or older CLI emits plain TSV.
+var _ core.ReplyFooterUsageOptOut = (*Agent)(nil)
+
+// SkipReplyFooterUsage keeps this separate CLI invocation out of the reply path.
+func (a *Agent) SkipReplyFooterUsage() bool { return true }
+
+// GetUsage implements core.UsageReporter by querying `agy usage --json`: one
+// bucket per model family, each with its five-hour and weekly windows. It
+// prefers structured JSON output and falls back to the tab-separated `agy usage`
+// text format when a wrapper or older CLI emits plain TSV. Disabled windows are
+// omitted because a disabled quota has no meaningful percentage or reset time.
 func (a *Agent) GetUsage(ctx context.Context) (*core.UsageReport, error) {
 	a.mu.RLock()
 	bin := a.cmd
@@ -76,7 +83,6 @@ func (a *Agent) GetUsage(ctx context.Context) (*core.UsageReport, error) {
 	prepareCmdForKill(cmd)
 	cmd.Cancel = func() error { return forceKillCmd(cmd) }
 	cmd.WaitDelay = time.Second
-
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -88,9 +94,9 @@ func (a *Agent) GetUsage(ctx context.Context) (*core.UsageReport, error) {
 		}
 		detail = redactAgyStderr(detail, env)
 		if detail != "" {
-			return nil, fmt.Errorf("antigravity usage: %s", detail)
+			return nil, fmt.Errorf("antigravity: agy usage: %s (%w)", detail, err)
 		}
-		return nil, fmt.Errorf("antigravity usage: %w", err)
+		return nil, fmt.Errorf("antigravity: agy usage: %w", err)
 	}
 
 	return parseAgyUsageOutput(stdout.Bytes(), time.Now())
@@ -133,8 +139,9 @@ func parseAgyUsageJSON(raw []byte, now time.Time) (*core.UsageReport, error) {
 	}
 
 	report := &core.UsageReport{
-		Provider: "antigravity",
-		Buckets:  make([]core.UsageBucket, 0, len(parsed.Command.Data.Groups)),
+		Provider:       "antigravity",
+		ShowAllBuckets: true,
+		Buckets:        make([]core.UsageBucket, 0, len(parsed.Command.Data.Groups)),
 	}
 	for _, grp := range parsed.Command.Data.Groups {
 		if len(grp.Buckets) == 0 {
@@ -215,7 +222,7 @@ func parseAgyUsageWindow(window, name string) (seconds int, label string) {
 //
 // The percentage is what remains, while core.UsageWindow stores what was used.
 func parseAgyUsage(out string, now time.Time) *core.UsageReport {
-	report := &core.UsageReport{Provider: "antigravity"}
+	report := &core.UsageReport{Provider: "antigravity", ShowAllBuckets: true}
 	byName := make(map[string]int)
 
 	for _, line := range strings.Split(out, "\n") {

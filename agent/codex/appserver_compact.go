@@ -69,16 +69,3 @@ func (s *appServerSession) signalCompaction(threadID string) {
 }
 
 var _ core.AgentSessionCanceller = (*appServerSession)(nil)
-
-func (s *appServerSession) CancelTurn() error {
-	s.stateMu.Lock()
-	threadID, turnID := s.CurrentSessionID(), s.currentTurn
-	s.stateMu.Unlock()
-	if turnID == "" {
-		return nil
-	}
-	if err := s.request("turn/interrupt", map[string]any{"threadId": threadID, "turnId": turnID}, nil); err != nil {
-		return fmt.Errorf("codex app-server turn/interrupt: %w", err)
-	}
-	return nil
-}

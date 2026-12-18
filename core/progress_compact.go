@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -242,6 +243,10 @@ type compactProgressWriter struct {
 	enabled    bool
 	style      string
 	usePayload bool
+	// suppressed points at the lane's /bg background flag. While true the
+	// writer reports success to its callers but performs no platform calls,
+	// so tool/thinking progress never leaks from a background task.
+	suppressed *atomic.Bool
 
 	content string
 	entries []string
@@ -453,6 +458,17 @@ func normalizeProgressAgentLabel(name string) string {
 	}
 }
 
+// setSuppressed links the writer to a lane's /bg background flag.
+func (w *compactProgressWriter) setSuppressed(flag *atomic.Bool) {
+	w.mu.Lock()
+	w.suppressed = flag
+	w.mu.Unlock()
+}
+
+func (w *compactProgressWriter) isSuppressed() bool {
+	return w.suppressed != nil && w.suppressed.Load()
+}
+
 // Append appends one progress item and updates the in-place message.
 // Returns true when compact rendering handled this item; false means caller
 // should fallback to legacy per-event send.
@@ -487,6 +503,11 @@ func (w *compactProgressWriter) accepting() bool {
 func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallback string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.isSuppressed() {
+		// Claim the event so callers do not fall back to a legacy chat send.
+		w.cancelTimerLocked()
+		return true
+	}
 	if !w.enabled || w.finalized {
 		return w.enabled && w.finalized
 	}
@@ -635,6 +656,11 @@ func (w *compactProgressWriter) renderCardContentLocked() bool {
 func (w *compactProgressWriter) Finalize(state ProgressCardState) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.isSuppressed() {
+		w.cancelTimerLocked()
+		w.finalized = true
+		return true
+	}
 	if !w.enabled {
 		return false
 	}
@@ -706,7 +732,7 @@ func (w *compactProgressWriter) Finalize(state ProgressCardState) bool {
 }
 
 func (w *compactProgressWriter) syncLocked(force bool) {
-	if w.ctx.Err() != nil || w.digestMode || w.finalized {
+	if w.ctx.Err() != nil || w.digestMode || w.finalized || w.isSuppressed() {
 		return
 	}
 	if force {
@@ -732,7 +758,7 @@ func (w *compactProgressWriter) syncLocked(force bool) {
 }
 
 func (w *compactProgressWriter) tryCreateLocked() {
-	if w.ctx.Err() != nil {
+	if w.ctx.Err() != nil || w.isSuppressed() {
 		return
 	}
 	handle, err := w.createOnceLocked()
@@ -872,7 +898,7 @@ func (w *compactProgressWriter) enterDigestLocked() {
 // digest mode is active. On success the digest fallback is abandoned because
 // the recreated card already carries the current progress snapshot.
 func (w *compactProgressWriter) tryRecoverLiveCardLocked() {
-	if !w.digestMode || w.ctx.Err() != nil || w.finalized {
+	if !w.digestMode || w.ctx.Err() != nil || w.finalized || w.isSuppressed() {
 		return
 	}
 	if w.content == "" {
@@ -979,7 +1005,7 @@ func (w *compactProgressWriter) maybeFlushDigestLocked(force bool) {
 }
 
 func (w *compactProgressWriter) flushDigestLocked() {
-	if w.ctx.Err() != nil {
+	if w.ctx.Err() != nil || w.isSuppressed() {
 		return
 	}
 	body := strings.TrimSpace(w.digestBuf.String())
@@ -1042,7 +1068,7 @@ func (w *compactProgressWriter) cancelTimerLocked() {
 func (w *compactProgressWriter) onTimer(gen int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if gen != w.timerGen || w.finalized {
+	if gen != w.timerGen || w.finalized || w.isSuppressed() {
 		return
 	}
 	w.timerStop = nil
