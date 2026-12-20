@@ -371,12 +371,32 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 		return models
 	}
 	if models := a.cliModels(ctx); len(models) > 0 {
-		return models
+		return a.collapseCLIModelVariants(ctx, models)
 	}
 	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
 		return models
 	}
 	return defaultAntigravityModels()
+}
+
+func (a *Agent) collapseCLIModelVariants(ctx context.Context, models []core.ModelOption) []core.ModelOption {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a.mu.RLock()
+	cmdName := a.cmd
+	extraArgs := append([]string(nil), a.cliExtraArgs...)
+	current := core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	learned := append([]string(nil), a.thoughtLevels...)
+	hasCustomRunner := a.modelsRunner != nil
+	env := core.MergeEnv(os.Environ(), append(append([]string(nil), a.configEnv...), a.providerEnvLocked()...))
+	a.mu.RUnlock()
+
+	efforts := learned
+	if len(efforts) == 0 && !hasCustomRunner {
+		efforts = agyCapabilitiesFor(ctx, cmdName, extraArgs, env).supportedEfforts()
+	}
+	return collapseAgyModelVariants(models, efforts, current)
 }
 
 func parseAgyModels(out string) []core.ModelOption {

@@ -570,18 +570,20 @@ type ResumeFailure struct {
 
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
-	Goal         *Goal // EventGoal; nil means cleared
-	Type         EventType
-	Content      string
-	PartID       string         // stable agent text-part ID, used to suppress replayed completed parts
-	TextPhase    string         // optional text boundary, e.g. "commentary" or "final_answer"
-	ToolName     string         // populated for EventToolUse, EventPermissionRequest
-	ToolInput    string         // human-readable summary of tool input
-	ToolInputRaw map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
-	ToolResult   string         // populated for EventToolResult
-	ToolStatus   string         // optional status for EventToolResult (e.g. completed/failed)
-	ToolExitCode *int           // optional exit code for EventToolResult
-	ToolSuccess  *bool          // optional success flag for EventToolResult
+	// PermissionRequiresReview marks explicit asks that bypass and approve-all cannot grant.
+	PermissionRequiresReview bool
+	Goal                     *Goal // EventGoal; nil means cleared
+	Type                     EventType
+	Content                  string
+	PartID                   string         // stable agent text-part ID, used to suppress replayed completed parts
+	TextPhase                string         // optional text boundary, e.g. "commentary" or "final_answer"
+	ToolName                 string         // populated for EventToolUse, EventPermissionRequest
+	ToolInput                string         // human-readable summary of tool input
+	ToolInputRaw             map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
+	ToolResult               string         // populated for EventToolResult
+	ToolStatus               string         // optional status for EventToolResult (e.g. completed/failed)
+	ToolExitCode             *int           // optional exit code for EventToolResult
+	ToolSuccess              *bool          // optional success flag for EventToolResult
 	// ToolCallID optionally ties the EventToolUse and EventToolResult events of
 	// one tool call. Empty means the agent did not provide a stable id.
 	ToolCallID string
