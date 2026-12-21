@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -1136,7 +1137,7 @@ func sameCodexPath(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	if filepath.Clean(a) == filepath.Clean(b) {
+	if normalizeCodexPathForCompare(a) == normalizeCodexPathForCompare(b) {
 		return true
 	}
 	left, err := os.Stat(a)
@@ -1145,6 +1146,30 @@ func sameCodexPath(a, b string) bool {
 	}
 	right, err := os.Stat(b)
 	return err == nil && os.SameFile(left, right)
+}
+
+// normalizeCodexPathForCompare unifies separators and folds case only for
+// Windows paths: on a Windows runtime, or for paths that clearly are Windows
+// paths (a drive letter like "D:" or a UNC "\\server\share" prefix). On POSIX a
+// backslash is a legal filename character, so other paths are only cleaned
+// and compared exactly: /srv/a\b and /srv/a/b, or /srv/Proj and /srv/proj,
+// stay different directories.
+func normalizeCodexPathForCompare(path string) string {
+	if runtime.GOOS != "windows" && !isWindowsStylePath(path) {
+		return filepath.Clean(path)
+	}
+	return strings.ToLower(filepath.ToSlash(filepath.Clean(strings.ReplaceAll(path, "\\", "/"))))
+}
+
+func isWindowsStylePath(path string) bool {
+	if strings.HasPrefix(path, `\\`) {
+		return true
+	}
+	if len(path) >= 2 && path[1] == ':' && (len(path) == 2 || path[2] == '/' || path[2] == '\\') {
+		c := path[0]
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}
+	return false
 }
 
 func uniqueCodexSkillDirs(paths []string) []string {
