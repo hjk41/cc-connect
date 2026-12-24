@@ -173,6 +173,9 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 	existingInstructions := readConfiguredDeveloperInstructions(instructionsHome)
 	developerPrompt := buildCodexDeveloperPrompt(lang, existingInstructions)
+	if extra := strings.TrimSpace(appendPrompt); extra != "" {
+		developerPrompt += "\n\n" + extra
+	}
 
 	return &Agent{
 		allowedTools:            toolallowlist.Parse(opts["allowed_tools"]),

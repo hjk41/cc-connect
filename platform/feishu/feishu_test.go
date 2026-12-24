@@ -1166,6 +1166,52 @@ func TestPreprocessFeishuMarkdown_NewlineBeforeCodeFence(t *testing.T) {
 	}
 }
 
+func TestPreprocessFeishuMarkdown_PreservesInlineTripleBackticks(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "outer_single_backtick_span_wrapping_triple_backticks",
+			input: "流程图也用 ` ```text ↓ ``` ` 画 ASCII 字符图；而 `cc-connect` 没有覆盖。\n\n### 2. 卡片与图表\n1. **没开 `card_mode = \"rich\"`**\n---\n### 怎么改",
+		},
+		{
+			name:  "triple_backtick_inline_code_span",
+			input: "列表不要混用 ``` `code` ``` 与普通文本。\n\n### 下一节\n正文",
+		},
+		{
+			name:  "code_literal_inside_existing_fenced_block",
+			input: "```go\ninput := \"some text```go\\ncode\\n```\"\n```\n\n### After",
+		},
+		{
+			name:  "unmatched_triple_backticks_followed_by_cjk_prose",
+			input: "流程图不要裸写 ``` 画 ASCII 字符图\n### 下一节",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := preprocessFeishuMarkdown(tc.input); got != tc.input {
+				t.Fatalf("preprocessFeishuMarkdown(%q) =\n%q\nwant unchanged:\n%q", tc.name, got, tc.input)
+			}
+		})
+	}
+
+	// Verify end-to-end card markdown assembly keeps subsequent sections outside any code fence.
+	raw := "流程图也用 ` ```text ↓ ``` ` 画 ASCII 字符图。\n\n### 2. 卡片与图表\n正文段落"
+	prepared := prepareCardMarkdown(preprocessFeishuMarkdown(raw))
+	if len(fencedCodeRanges(prepared)) != 0 {
+		t.Fatalf("prepareCardMarkdown unexpectedly opened a fenced code block:\n%s", prepared)
+	}
+}
+
+func TestPreprocessFeishuMarkdown_FourBacktickGluedFence(t *testing.T) {
+	input := "示例：````markdown\n```go\nx := 1\n```\n````"
+	want := "示例：\n````markdown\n```go\nx := 1\n```\n````"
+	if got := preprocessFeishuMarkdown(input); got != want {
+		t.Fatalf("preprocessFeishuMarkdown four-backtick fence =\n%q\nwant:\n%q", got, want)
+	}
+}
+
 func TestPreprocessFeishuMarkdown_AlreadyNewline(t *testing.T) {
 	input := "text\n```go\ncode\n```"
 	out := preprocessFeishuMarkdown(input)

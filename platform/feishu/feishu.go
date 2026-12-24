@@ -4939,32 +4939,140 @@ func hasComplexMarkdown(s string) bool {
 // Row-based tables do not consume these slots.
 const maxCardTables = 5
 
-// preprocessFeishuMarkdown ensures code fences have a newline before them,
-// which prevents rendering issues in Feishu card markdown.
-// Tables, headings, blockquotes, etc. are rendered natively by the card markdown element.
+// preprocessFeishuMarkdown ensures misplaced opening code fences (such as
+// "some text```go\ncode\n```") start on their own line without splitting
+// inline code spans (e.g. "` ```text ↓ ``` `" or "```inline```") or rewriting
+// literals inside existing fenced code blocks.
 func preprocessFeishuMarkdown(md string) string {
-	// Ensure a run of three or more backticks has a newline before it (unless
-	// at the start of a line). Treat a whole run atomically: inserting inside a
-	// four-backtick fence would corrupt the marker and change fallback source.
+	if !strings.Contains(md, "```") {
+		return md
+	}
 	var b strings.Builder
-	b.Grow(len(md) + 32)
+	b.Grow(len(md) + 16)
+
+	var fenceChar byte
+	var fenceLen int
+	inFence := false
+
 	for i := 0; i < len(md); {
-		if md[i] != '`' {
+		atLineStart := i == 0 || md[i-1] == '\n'
+		if atLineStart {
+			line, next := markdownLineAt(md, i)
+			if inFence {
+				if closingFenceLine(line, fenceChar, fenceLen) {
+					inFence = false
+				}
+				b.WriteString(md[i:next])
+				i = next
+				continue
+			}
+			if ch, n, ok := openingFenceLine(line); ok {
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+				b.WriteString(md[i:next])
+				i = next
+				continue
+			}
+		}
+
+		if md[i] != '`' || isEscapedAt(md, i) {
 			b.WriteByte(md[i])
 			i++
 			continue
 		}
-		j := i
-		for j < len(md) && md[j] == '`' {
-			j++
+
+		run := 1
+		for i+run < len(md) && md[i+run] == '`' {
+			run++
 		}
-		if j-i >= 3 && i > 0 && md[i-1] != '\n' {
+
+		lineEnd := len(md)
+		if rel := strings.IndexByte(md[i:], '\n'); rel >= 0 {
+			lineEnd = i + rel
+		}
+
+		if run >= 3 && !atLineStart && lineEnd < len(md) && isGluedOpeningFence(md, i, run, lineEnd) {
 			b.WriteByte('\n')
+			b.WriteString(md[i : lineEnd+1])
+			inFence = true
+			fenceChar = '`'
+			fenceLen = run
+			i = lineEnd + 1
+			continue
 		}
-		b.WriteString(md[i:j])
-		i = j
+
+		if closeAt := findInlineCodeClose(md, i+run, run); closeAt >= 0 {
+			b.WriteString(md[i : closeAt+run])
+			i = closeAt + run
+			continue
+		}
+
+		b.WriteString(md[i : i+run])
+		i += run
 	}
 	return b.String()
+}
+
+func isGluedOpeningFence(md string, pos, run, lineEnd int) bool {
+	info := strings.TrimRight(md[pos+run:lineEnd], " \t\r")
+	if !isLikelyFenceInfoString(info) {
+		return false
+	}
+	if closeAt := findInlineCodeClose(md, lineEnd+1, run); closeAt >= 0 {
+		closeLineStart := strings.LastIndexByte(md[:closeAt], '\n') + 1
+		closeLine, _ := markdownLineAt(md, closeLineStart)
+		return closingFenceLine(closeLine, '`', run)
+	}
+	return true
+}
+
+func isLikelyFenceInfoString(info string) bool {
+	if info == "" {
+		return true
+	}
+	if strings.ContainsRune(info, '`') {
+		return false
+	}
+	c0 := info[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+		return false
+	}
+	for i := 0; i < len(info); i++ {
+		if info[i] < 0x20 || info[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func findInlineCodeClose(md string, from, run int) int {
+	for i := from; i < len(md); {
+		if md[i] == '\n' {
+			nextLine, _ := markdownLineAt(md, i+1)
+			if strings.TrimSpace(nextLine) == "" {
+				return -1
+			}
+			if ch, n, ok := openingFenceLine(nextLine); ok && (ch != '`' || n != run || !closingFenceLine(nextLine, '`', run)) {
+				return -1
+			}
+			i++
+			continue
+		}
+		if md[i] != '`' {
+			i++
+			continue
+		}
+		n := 1
+		for i+n < len(md) && md[i+n] == '`' {
+			n++
+		}
+		if n == run {
+			return i
+		}
+		i += n
+	}
+	return -1
 }
 
 var markdownIndicators = []string{
