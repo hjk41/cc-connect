@@ -206,10 +206,17 @@ const (
 	MsgToolResultFmtOk             MsgKey = "tool_result_fmt_ok"
 	MsgToolResultFmtFailed         MsgKey = "tool_result_fmt_failed"
 	MsgExecutionStopped            MsgKey = "execution_stopped"
+	MsgRelayExecutionStopped       MsgKey = "relay_execution_stopped"
 	MsgSessionCloseFailed          MsgKey = "session_close_failed"
 	MsgSessionResumeReset          MsgKey = "session_resume_reset"
 	MsgSessionResumeUnsafe         MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled            MsgKey = "session_cancelled"
+	MsgResumeChoice                MsgKey = "resume_choice"
+	MsgResumeRetry                 MsgKey = "resume_retry"
+	MsgResumeFresh                 MsgKey = "resume_fresh"
+	MsgResumeDiscard               MsgKey = "resume_discard"
+	MsgResumeExpired               MsgKey = "resume_expired"
+	MsgResumeDiscarded             MsgKey = "resume_discarded"
 	MsgThreadWriterConflict        MsgKey = "thread_writer_conflict"
 	MsgAgentTurnReleaseReset       MsgKey = "agent_turn_release_reset"
 	MsgNoExecution                 MsgKey = "no_execution"
@@ -1151,6 +1158,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "⏹ 実行を停止しました。",
 		LangSpanish:            "⏹ Ejecución detenida.",
 	},
+	MsgRelayExecutionStopped: {
+		LangEnglish:            "⏹ Relay task stopped.",
+		LangChinese:            "⏹ Relay 任务已停止。",
+		LangTraditionalChinese: "⏹ Relay 任務已停止。",
+		LangJapanese:           "⏹ Relay タスクを停止しました。",
+		LangSpanish:            "⏹ Tarea relay detenida.",
+	},
 	MsgSessionCloseFailed: {
 		LangEnglish:            "⚠️ Warning: the stopped session's background process could not be confirmed killed. It may still be running and using its old credentials.",
 		LangChinese:            "⚠️ 警告：已停止会话的后台进程未能确认已终止，可能仍在运行并占用原有凭证。",
@@ -1353,6 +1367,48 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 會話已過期，請發送 /new 開始新會話",
 		LangJapanese:           "⚠️ セッションが期限切れです。/new で新しい会話を開始してください。",
 		LangSpanish:            "⚠️ Sesión expirada. Usa /new para iniciar una nueva conversación.",
+	},
+	MsgResumeChoice: {
+		LangEnglish:            "Could not resume. Your message was not sent. Retry or send it in a new session. Buttons expire in 10 minutes.",
+		LangChinese:            "恢复失败，消息尚未发送。可重试或在新会话中发送，按钮 10 分钟内有效。",
+		LangTraditionalChinese: "恢復失敗，訊息尚未送出。可重試或在新對話中送出，按鈕 10 分鐘內有效。",
+		LangJapanese:           "再開できず、メッセージは未送信です。再試行するか新しいセッションで送信してください。ボタンは10分間有効です。",
+		LangSpanish:            "No se pudo reanudar. Tu mensaje no se envió. Reintenta o envíalo en una sesión nueva. Los botones caducan en 10 minutos.",
+	},
+	MsgResumeRetry: {
+		LangEnglish:            "Retry original",
+		LangChinese:            "重试原会话",
+		LangTraditionalChinese: "重試原對話",
+		LangJapanese:           "元の会話で再試行",
+		LangSpanish:            "Reintentar",
+	},
+	MsgResumeFresh: {
+		LangEnglish:            "Send in new session",
+		LangChinese:            "新开会话并发送",
+		LangTraditionalChinese: "開新對話並送出",
+		LangJapanese:           "新しい会話で送信",
+		LangSpanish:            "Enviar en sesión nueva",
+	},
+	MsgResumeDiscard: {
+		LangEnglish:            "Cancel send",
+		LangChinese:            "取消发送",
+		LangTraditionalChinese: "取消傳送",
+		LangJapanese:           "送信をキャンセル",
+		LangSpanish:            "Cancelar envío",
+	},
+	MsgResumeExpired: {
+		LangEnglish:            "This choice is no longer available.",
+		LangChinese:            "此操作已失效。",
+		LangTraditionalChinese: "此操作已失效。",
+		LangJapanese:           "この操作は無効です。",
+		LangSpanish:            "Esta opción ya no está disponible.",
+	},
+	MsgResumeDiscarded: {
+		LangEnglish:            "Message discarded. The original session is still selected.",
+		LangChinese:            "已取消发送，仍保留原会话。",
+		LangTraditionalChinese: "已取消傳送，仍保留原對話。",
+		LangJapanese:           "送信を取り消しました。元の会話を保持します。",
+		LangSpanish:            "Envío cancelado. Se mantiene la sesión original.",
 	},
 	MsgThreadWriterConflict: {
 		LangEnglish:            "This conversation is open in another client. Close it there and retry, or start a new session.",
@@ -6242,6 +6298,8 @@ Do NOT guess or modify the name — use it exactly as shown (e.g. "gemini", not 
 This sends a message to the target bot and waits for its response (printed to stdout).
 The conversation is visible in the group chat and each bot maintains its own relay session.
 
+For a long-running task, add --live to show the target bot's thinking and tool progress in the group while it runs; the task can be stopped with /stop.
+
 Environment variables CC_PROJECT and CC_SESSION_KEY are already set, so the relay knows which group chat to use.`,
 		LangChinese: `### Bot 之间转发 (relay)
 当需要和另一个 bot 通信(例如向另一个 AI agent 提问)时,使用:
@@ -6251,7 +6309,7 @@ Environment variables CC_PROJECT and CC_SESSION_KEY are already set, so the rela
 重要:<目标项目名> 必须是 /bind 命令输出里的 EXACT 项目名。
 不要猜测或修改名字 —— 完全照搬显示值(例如 "gemini" 而不是 "gemini-bot")。
 
-这会把消息发给目标 bot 并等待它的回复(打印到 stdout)。
+这会把消息发给目标 bot 并等待它的回复(打印到 stdout)。长时间任务可加 --live，目标 bot 的思考和工具调用会实时显示在群里，执行中可用 /stop 停止。
 会话在群聊里可见,每个 bot 维护自己的 relay 会话。
 
 环境变量 CC_PROJECT 和 CC_SESSION_KEY 已经设置好,relay 知道用哪个群聊。`,

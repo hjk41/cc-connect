@@ -53,6 +53,16 @@ go test ./...
 - Run `go test ./core/ -run TestCUJ` for engine, session, scheduling, or command-handler changes; run `go test -race ./...` for concurrency changes.
 - For multi-step user behavior, update the relevant CUJ in `core/cuj_test.go` and assert what users see.
 - Format changed Go files with `gofmt`. New user-facing strings need all supported translations in `core/i18n.go`.
+
+For changes in `web/`, also run this there:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test
+```
+
+Some web tests run in Google Chrome. If it isn't installed, set `CHROME_PATH` to the program file of another Chrome or Chromium.
 - Call out breaking changes explicitly in the PR description.
 - Update docs or examples when behavior or configuration changes.
 - If you are fixing an issue, link it in the PR body with `Closes #<number>` when appropriate.
@@ -119,6 +129,16 @@ Go 会嵌入 Web UI，需先构建前端。仅修改 Go 时可以用 `go test -t
 ```bash
 go test ./...
 ```
+
+如果改动了 `web/`，还请在该目录下执行：
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test
+```
+
+部分前端测试需要 Google Chrome。如果没有安装，请将 `CHROME_PATH` 设为其他 Chrome 或 Chromium 的可执行文件路径。
 
 - 如果包含 breaking change，请在 PR 描述中明确说明。
 - 引擎、会话、定时任务或命令处理器改动需执行 `go test ./core/ -run TestCUJ`；并发改动需执行 `go test -race ./...`。

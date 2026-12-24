@@ -504,6 +504,9 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		if resp.Thread.ID == "" {
 			return fmt.Errorf("codex app-server resume returned empty thread id")
 		}
+		if resp.Thread.ID != resumeID {
+			return fmt.Errorf("codex app-server resumed a different thread")
+		}
 		resp.logEffectivePermissions("thread/resume", spec)
 		s.applyThreadSandbox(resp.appServerPermissionState)
 		if err := s.validatePermissionProfile(resp.appServerPermissionState); err != nil {
