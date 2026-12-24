@@ -1681,6 +1681,7 @@ func TestOpenCodeExecutableFixture(t *testing.T) {
 		time.Sleep(10 * time.Second)
 	case "stderr-descendant", "stderr-descendant-exit7":
 		child := exec.Command(os.Args[0], "-test.run=^TestOpenCodeExecutableFixture$")
+		child.Dir = os.TempDir()
 		child.Env = append(os.Environ(), "CC_OPENCODE_TEST_FIXTURE=hold-stderr")
 		child.Stderr = os.Stderr
 		if err := child.Start(); err != nil {

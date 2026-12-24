@@ -1,13 +1,11 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -43,7 +41,7 @@ func TestBridgeStartupRequiredTransport(t *testing.T) {
 			cfg := &config.Config{Bridge: bridge, Projects: tc.projects}
 			server, err := startBridge(cfg, nil)
 			if tc.required {
-				if server != nil || !errors.Is(err, syscall.EADDRINUSE) || !strings.Contains(err.Error(), `project "external"`) {
+				if server != nil || !core.IsAddrInUseError(err) || !strings.Contains(err.Error(), `project "external"`) {
 					t.Fatalf("expected startup failure for external project, got server=%v err=%v", server != nil, err)
 				}
 			} else if err != nil || server == nil || server.Listening() || server.LastError() == "" {

@@ -9,18 +9,16 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/chenhg5/cc-connect/internal/testutil"
 )
 
 func TestAvailableModels_CachesCLIResult(t *testing.T) {
 	dir := t.TempDir()
 	counter := filepath.Join(dir, "calls")
-	script := filepath.Join(dir, "agy")
-	body := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + counter + "\n" +
+	body := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + filepath.ToSlash(counter) + "'\n" +
 		"printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n" +
 		"printf 'claude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n'\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := testutil.Shell(t, filepath.Join(dir, "agy"), body)
 
 	a := &Agent{cmd: script, activeIdx: -1}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -63,15 +61,12 @@ func TestAvailableModels_ServesStaleCacheWhenRefreshFails(t *testing.T) {
 func TestAvailableModels_CacheIsScopedToProvider(t *testing.T) {
 	dir := t.TempDir()
 	counter := filepath.Join(dir, "calls")
-	script := filepath.Join(dir, "agy")
-	body := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + counter + "\n" +
+	body := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + filepath.ToSlash(counter) + "'\n" +
 		"case \"$PROVIDER_TAG\" in\n" +
 		"  alpha) printf 'alpha-model\\tAlpha\\n' ;;\n" +
 		"  beta) printf 'beta-model\\tBeta\\n' ;;\n" +
 		"esac\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := testutil.Shell(t, filepath.Join(dir, "agy"), body)
 
 	a := &Agent{
 		cmd:       script,
