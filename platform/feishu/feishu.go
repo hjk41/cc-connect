@@ -5035,7 +5035,7 @@ func isLikelyFenceInfoString(info string) bool {
 		return false
 	}
 	c0 := info[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+	if (c0 < 'a' || c0 > 'z') && (c0 < 'A' || c0 > 'Z') {
 		return false
 	}
 	for i := 0; i < len(info); i++ {
