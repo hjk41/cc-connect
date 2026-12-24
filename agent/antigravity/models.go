@@ -104,6 +104,7 @@ func (a *Agent) recordModels(models []core.ModelOption) {
 
 func (a *Agent) invalidateCLIModelsCacheLocked() {
 	a.modelsMu.Lock()
+	a.cachedModels = nil
 	a.cachedModelsAt = time.Time{}
 	a.modelsMu.Unlock()
 	if a.modelsRunner == nil {

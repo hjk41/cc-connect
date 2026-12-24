@@ -67,6 +67,16 @@ type Agent struct {
 	cachedModelsAt    time.Time
 	modelsFetching    chan struct{}
 	modelsRunner      cliModelsRunner
+
+	// modelCache keeps the list returned by "agy models" keyed by provider so
+	// switching providers and opening /model avoid redundant multi-second CLI lookups.
+	modelCacheMu sync.Mutex
+	modelCache   map[string]modelCacheEntry
+}
+
+type modelCacheEntry struct {
+	models []core.ModelOption
+	at     time.Time
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -366,15 +376,84 @@ func (a *Agent) configuredModels() []core.ModelOption {
 	return core.GetProviderModels(a.providers, a.activeIdx)
 }
 
+// modelCacheTTL is how long a successful "agy models" result is reused before
+// asking the CLI again. The list changes rarely; a stale copy is still served
+// when the refresh fails.
+const modelCacheTTL = 10 * time.Minute
+
+// antigravityModelListTimeout gives "agy models" enough time to query the
+// signed-in account. Other agents keep the engine's shorter default.
+const antigravityModelListTimeout = 20 * time.Second
+
+func (a *Agent) ModelListTimeout() time.Duration { return antigravityModelListTimeout }
+
+func (a *Agent) modelCacheKeyLocked() string {
+	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
+		return ""
+	}
+	p := a.providers[a.activeIdx]
+	return p.Name + "\x00" + p.BaseURL + "\x00" + p.Model
+}
+
+func (a *Agent) modelCacheKey() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.modelCacheKeyLocked()
+}
+
+func (a *Agent) lookupModelCache(key string) (fresh, stale []core.ModelOption) {
+	a.modelCacheMu.Lock()
+	defer a.modelCacheMu.Unlock()
+	entry, ok := a.modelCache[key]
+	if !ok || len(entry.models) == 0 {
+		return nil, nil
+	}
+	if time.Since(entry.at) < modelCacheTTL {
+		return entry.models, nil
+	}
+	return nil, entry.models
+}
+
+func (a *Agent) storeModels(key string, models []core.ModelOption) {
+	if len(models) == 0 {
+		return
+	}
+	a.modelCacheMu.Lock()
+	if a.modelCache == nil {
+		a.modelCache = make(map[string]modelCacheEntry)
+	}
+	a.modelCache[key] = modelCacheEntry{models: models, at: time.Now()}
+	a.modelCacheMu.Unlock()
+}
+
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
+	a.mu.RLock()
+	hasCustomRunner := a.modelsRunner != nil
+	a.mu.RUnlock()
+
+	key := a.modelCacheKey()
+	var fresh, stale []core.ModelOption
+	if !hasCustomRunner {
+		fresh, stale = a.lookupModelCache(key)
+		if len(fresh) > 0 {
+			return a.collapseCLIModelVariants(ctx, fresh)
+		}
+	}
 	if models := a.cliModels(ctx); len(models) > 0 {
+		if !hasCustomRunner {
+			a.storeModels(key, models)
+		}
 		return a.collapseCLIModelVariants(ctx, models)
 	}
 	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
+		a.storeModels(a.modelCacheKey(), models)
 		return models
+	}
+	if len(stale) > 0 {
+		return stale
 	}
 	return defaultAntigravityModels()
 }
