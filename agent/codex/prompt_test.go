@@ -92,3 +92,18 @@ func TestBuildCodexDeveloperPrompt_OrderAndSections(t *testing.T) {
 		t.Fatal("attachment guidance missing")
 	}
 }
+
+func TestCodexAgent_AppendSystemPromptIncludedInDeveloperInstructions(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	raw, err := New(map[string]any{
+		"cmd":                  os.Args[0],
+		"append_system_prompt": "Use rich Feishu card markdown.",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a := raw.(*Agent)
+	if !strings.Contains(a.developerPrompt, "Use rich Feishu card markdown.") {
+		t.Fatalf("developerPrompt missing append_system_prompt: %q", a.developerPrompt)
+	}
+}
