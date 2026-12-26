@@ -321,6 +321,20 @@ func (s *APIServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	if workDir == "" {
 		workDir = req.CWD
 	}
+	// Pre-validate attachment delivery target and policy before sending any
+	// accompanying message text so a request carrying audio/video attachments
+	// cannot leak req.Message to a fallback session and then fail on media.
+	hasAttachments := len(req.Images) > 0 || len(req.Files) > 0 || len(req.Audios) > 0 || len(req.Videos) > 0
+	if hasAttachments {
+		if _, _, _, err := engine.resolveOutboundSessionTarget(req.SessionKey, true); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !engine.attachmentSendEnabled {
+			http.Error(w, ErrAttachmentSendDisabled.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
 	if req.Message != "" || len(req.Images) > 0 || len(req.Files) > 0 {
 		if err := engine.SendToSessionWithOptions(req.SessionKey, req.Message, req.Images, req.Files, SendOptions{WorkDir: workDir, AtUsers: req.AtUsers, AtAll: req.AtAll}); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

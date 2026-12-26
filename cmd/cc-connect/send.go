@@ -86,9 +86,9 @@ func parseSendArgs(args []string) (core.SendRequest, string, error) {
 			}
 			i++
 			req.Project = args[i]
-		case "--session", "-s":
+		case "--session", "--session-key", "-s":
 			if i+1 >= len(args) {
-				return req, "", fmt.Errorf("--session requires a value")
+				return req, "", fmt.Errorf("%s requires a value", args[i])
 			}
 			i++
 			req.SessionKey = args[i]
@@ -157,7 +157,13 @@ func parseSendArgs(args []string) (core.SendRequest, string, error) {
 			dataDir = args[i]
 		case "--help", "-h":
 			return req, "", errSendUsage
+		case "--":
+			positional = append(positional, args[i+1:]...)
+			i = len(args)
 		default:
+			if isSendFlagLike(args[i]) {
+				return req, "", fmt.Errorf("unknown flag: %s", args[i])
+			}
 			positional = append(positional, args[i])
 		}
 	}
@@ -213,6 +219,17 @@ func parseSendArgs(args []string) (core.SendRequest, string, error) {
 	}
 
 	return req, dataDir, nil
+}
+
+func isSendFlagLike(arg string) bool {
+	if strings.HasPrefix(arg, "--") {
+		return len(arg) > 2 && isASCIIAlpha(arg[2])
+	}
+	return len(arg) == 2 && arg[0] == '-' && isASCIIAlpha(arg[1])
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func loadImageAttachments(paths []string, maxSize int64) ([]core.ImageAttachment, error) {
@@ -382,9 +399,10 @@ Options:
       --stdin              Read message from stdin (best for long/special-char messages)
       --at-users <ids>     @ user IDs, comma-separated (DingTalk)
       --at-all             @ everyone (DingTalk)
-  -p, --project <name>     Target project (optional if only one project)
-  -s, --session <key>      Target session key (optional, picks first active)
-      --data-dir <path>    Data directory (default: ~/.cc-connect)
+  -p, --project <name>           Target project (optional if only one project)
+  -s, --session, --session-key <key>
+                                 Target session key (optional, picks first active)
+      --data-dir <path>          Data directory (default: ~/.cc-connect)
   -h, --help               Show this help
 
 Examples:
