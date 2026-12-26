@@ -840,3 +840,101 @@ func TestSetMaxAttachmentSize_ConcurrentSafe(t *testing.T) {
 	}
 	<-done
 }
+
+func TestHandleSend_MediaAttachmentsDoNotLeakMessageOnTargetError(t *testing.T) {
+	tests := []struct {
+		name string
+		req  SendRequest
+	}{
+		{
+			name: "video with ambiguous active sessions",
+			req: SendRequest{
+				Project: "test",
+				Message: "should not be sent",
+				Videos: []FileAttachment{{
+					MimeType: "video/mp4",
+					Data:     []byte("mp4"),
+					FileName: "demo.mp4",
+				}},
+			},
+		},
+		{
+			name: "audio with ambiguous active sessions",
+			req: SendRequest{
+				Project: "test",
+				Message: "should not be sent",
+				Audios: []FileAttachment{{
+					MimeType: "audio/ogg",
+					Data:     []byte("opus"),
+					FileName: "voice.opus",
+				}},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := &stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+			p2 := &stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+			engine := NewEngine("test", &stubAgent{}, []Platform{p1, p2}, "", LangEnglish)
+			engine.interactiveStates["session-1"] = &interactiveState{platform: p1, replyCtx: "ctx-1"}
+			engine.interactiveStates["session-2"] = &interactiveState{platform: p2, replyCtx: "ctx-2"}
+
+			api := &APIServer{engines: map[string]*Engine{"test": engine}}
+			body, err := json.Marshal(tc.req)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/send", bytes.NewReader(body))
+			rec := httptest.NewRecorder()
+			api.handleSend(rec, req)
+
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "multiple active sessions") {
+				t.Fatalf("body = %q, want multiple active sessions error", rec.Body.String())
+			}
+			if got := append(p1.getSent(), p2.getSent()...); len(got) != 0 {
+				t.Fatalf("message leaked before attachment validation failed: %v", got)
+			}
+		})
+	}
+}
+
+func TestHandleSend_VideoDisabledDoesNotLeakMessage(t *testing.T) {
+	p := &stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	engine := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	engine.SetAttachmentSendEnabled(false)
+	engine.interactiveStates["session-1"] = &interactiveState{platform: p, replyCtx: "ctx-1"}
+
+	api := &APIServer{engines: map[string]*Engine{"test": engine}}
+	body, err := json.Marshal(SendRequest{
+		Project:    "test",
+		SessionKey: "session-1",
+		Message:    "should not be sent",
+		Videos: []FileAttachment{{
+			MimeType: "video/mp4",
+			Data:     []byte("mp4"),
+			FileName: "demo.mp4",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/send", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	api.handleSend(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), ErrAttachmentSendDisabled.Error()) {
+		t.Fatalf("body = %q, want %q", rec.Body.String(), ErrAttachmentSendDisabled.Error())
+	}
+	if got := p.getSent(); len(got) != 0 {
+		t.Fatalf("message leaked when attachments disabled: %v", got)
+	}
+}

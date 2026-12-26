@@ -366,3 +366,72 @@ func TestBuildSendPayload_JSONRoundTrip(t *testing.T) {
 		t.Fatalf("decoded files = %#v", decoded.Files)
 	}
 }
+
+func TestParseSendArgs_SessionKeyAlias(t *testing.T) {
+	t.Setenv("CC_PROJECT", "")
+	t.Setenv("CC_SESSION_KEY", "")
+	t.Setenv("CC_SESSION", "")
+
+	dir := t.TempDir()
+	videoPath := filepath.Join(dir, "demo.mp4")
+	if err := os.WriteFile(videoPath, []byte("mp4"), 0o644); err != nil {
+		t.Fatalf("write video: %v", err)
+	}
+
+	req, _, err := parseSendArgs([]string{
+		"--project", "agy_cli_bot",
+		"--session-key", "feishu:oc_chat:ou_user",
+		"--video", videoPath,
+	})
+	if err != nil {
+		t.Fatalf("parseSendArgs returned error: %v", err)
+	}
+	if req.Project != "agy_cli_bot" {
+		t.Fatalf("project = %q, want agy_cli_bot", req.Project)
+	}
+	if req.SessionKey != "feishu:oc_chat:ou_user" {
+		t.Fatalf("session = %q, want feishu:oc_chat:ou_user", req.SessionKey)
+	}
+	if req.Message != "" {
+		t.Fatalf("message = %q, want empty (flag must not leak into message)", req.Message)
+	}
+	if len(req.Videos) != 1 || req.Videos[0].FileName != "demo.mp4" {
+		t.Fatalf("videos = %#v, want [demo.mp4]", req.Videos)
+	}
+
+	if _, _, err := parseSendArgs([]string{"--session-key"}); err == nil {
+		t.Fatal("expected error when --session-key is missing its value")
+	}
+}
+
+func TestParseSendArgs_RejectsUnknownFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"--unknown-flag", "feishu:oc_chat:ou_user"},
+		{"--session-key=feishu:oc_chat:ou_user"},
+		{"-x", "hello"},
+	} {
+		_, _, err := parseSendArgs(args)
+		if err == nil || !strings.Contains(err.Error(), "unknown flag") {
+			t.Fatalf("parseSendArgs(%v) err = %v, want unknown flag error", args, err)
+		}
+	}
+
+	// Non-flag leading dashes and explicit "--" terminator still work as message text.
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-1", "degrees"}, "-1 degrees"},
+		{[]string{"---"}, "---"},
+		{[]string{"- bullet item"}, "- bullet item"},
+		{[]string{"--", "--literal-flag", "value"}, "--literal-flag value"},
+	} {
+		req, _, err := parseSendArgs(tc.args)
+		if err != nil {
+			t.Fatalf("parseSendArgs(%v) unexpected error: %v", tc.args, err)
+		}
+		if req.Message != tc.want {
+			t.Fatalf("parseSendArgs(%v) message = %q, want %q", tc.args, req.Message, tc.want)
+		}
+	}
+}
